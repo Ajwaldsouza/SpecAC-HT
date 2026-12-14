@@ -85,6 +85,29 @@ ZERO_DUTY_CYCLES = tuple([0] * NUM_LED_CHANNELS) # Use tuple for immutable zero 
 # --- End Cached Regex and Lookups ---
 
 
+# --- Board Discovery ---
+XIAO_VID = 0x2E8A  # MicroPython on RP2040
+XIAO_PID = 0x0005
+SIM_PORTS_ENV = "SPECAC_SIM_PORTS"  # Test hook: path to the ports file written by tools/fake_board.py
+
+def list_board_ports():
+    """Return (device, serial_number) for every connected chamber board.
+
+    Normally this lists USB serial ports with the XIAO RP2040 VID/PID. If the
+    SPECAC_SIM_PORTS environment variable names a simulator ports file, the
+    simulated boards in that file are returned instead.
+    """
+    sim_file = os.environ.get(SIM_PORTS_ENV)
+    if sim_file:
+        with open(sim_file, 'r') as f:
+            data = json.load(f)
+        return [(b["device"], b["serial"]) for b in data.get("boards", [])
+                if b.get("device") and b.get("serial")]
+    return [(p.device, p.serial_number) for p in list_ports.comports()
+            if p.vid == XIAO_VID and p.pid == XIAO_PID and p.serial_number]
+# --- End Board Discovery ---
+
+
 # --- GUI Action Classes (No changes needed) ---
 class GUIAction: pass
 class StatusUpdate(GUIAction):
@@ -895,13 +918,10 @@ class LEDControlGUI:
     def detect_xiao_boards(self):
         """Detect connected XIAO boards and assign chamber numbers."""
         results = []
-        try: ports_info = list_ports.comports()
+        try: board_ports = list_board_ports()
         except Exception as e: print(f"Error listing ports: {e}"); self.gui_queue.put(StatusUpdate(f"Error listing ports: {e}", True)); return []
-        xiao_ports = [p for p in ports_info if p.vid == 0x2E8A and p.pid == 0x0005]
         temp_ids = set(); existing_chambers = set(self.chamber_mapping.values())
-        for p_info in xiao_ports:
-            sn = p_info.serial_number; port = p_info.device
-            if not sn: continue
+        for port, sn in board_ports:
             cn = self.chamber_mapping.get(sn)
             if cn is None:
                 warn_msg = f"Warn: Board S/N {sn} ({port}) not mapped."

@@ -1,0 +1,278 @@
+#!/usr/bin/env python3
+"""End-to-end regression checks: the real host app against simulated boards.
+
+Runs LEDControlGUI with its window hidden, against tools/fake_board.py: three
+boards mapped to chambers 1-3 and one unmapped. Dialogs are answered
+automatically and the app's clock is faked, so schedule changes can be
+tested without waiting. Every check compares what the simulated boards
+actually received with what they should have received.
+
+Run from the repository root (needs a desktop session, because Tk opens a display):
+    python3 tools/regression.py
+Exit status is 0 when every check passes.
+"""
+import datetime as dt
+import json
+import os
+import sys
+import tempfile
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(HERE)
+sys.path.insert(0, os.path.join(ROOT, "host"))
+sys.path.insert(0, HERE)
+
+import fake_board  # noqa: E402
+
+TMP = tempfile.mkdtemp(prefix="specac_regression_")
+PORTS_FILE = os.path.join(TMP, "ports.json")
+SIM_LOG = os.path.join(TMP, "simulator.log")
+EXPORT_FILE = os.path.join(TMP, "export.json")
+os.environ["SPECAC_SIM_PORTS"] = PORTS_FILE
+
+import tkinter as tk  # noqa: E402
+import led_control_gui as appmod  # noqa: E402
+
+CHANNELS = appmod.LED_CHANNEL_NAMES
+CHAMBER_OF_SIM_BOARD = {1: 1, 2: 2, 3: 3}  # simulator board number -> chamber; board 4 is unmapped
+
+
+# --- Fake clock: the app reads datetime.now(); the checks set it ---
+class FakeClock:
+    current = dt.datetime(2026, 1, 1, 12, 0)
+
+    @classmethod
+    def now(cls, tz=None):
+        return cls.current
+
+
+def set_clock(hhmm):
+    h, m = map(int, hhmm.split(":"))
+    FakeClock.current = dt.datetime(2026, 1, 1, h, m)
+
+
+appmod.datetime = FakeClock
+
+# --- Dialogs: answered automatically and recorded ---
+dialogs = []
+
+
+def _auto(kind, answer):
+    def respond(*args, **kwargs):
+        dialogs.append((kind, args[:2]))
+        return answer
+    return respond
+
+
+for _name in ("showerror", "showwarning", "showinfo"):
+    setattr(appmod.messagebox, _name, _auto(_name, "ok"))
+appmod.messagebox.askokcancel = _auto("askokcancel", True)
+appmod.messagebox.askyesno = _auto("askyesno", True)
+appmod.filedialog.asksaveasfilename = lambda **kwargs: EXPORT_FILE
+appmod.filedialog.askopenfilename = lambda **kwargs: EXPORT_FILE
+
+# --- Check helpers ---
+results = []
+
+
+def check(name, ok, detail=""):
+    results.append((name, bool(ok)))
+    print(f"{'PASS' if ok else 'FAIL'}  {name}" + (f"\n      {detail}" if detail and not ok else ""), flush=True)
+
+
+def wait(condition, timeout=10.0):
+    """Inside scenario(): `ok = yield wait(cond, timeout)` lets the Tk main loop
+    run until cond() is true or the timeout passes, then returns cond()."""
+    return condition, timeout
+
+
+def pause(seconds):
+    return (lambda: False), seconds
+
+
+def run_in_mainloop(scenario):
+    """Drive the scenario generator from inside root.mainloop(), the same way
+    the real app runs, polling each wait condition every 20 ms."""
+    def advance(value=None):
+        try:
+            condition, timeout = scenario.send(value)
+        except StopIteration:
+            try:
+                root.quit()
+            except tk.TclError:
+                pass
+            return
+        started = time.time()
+
+        def poll():
+            if condition():
+                advance(True)
+            elif time.time() - started > timeout:
+                advance(bool(condition()))
+            else:
+                root.after(20, poll)
+        root.after(20, poll)
+    root.after(0, advance)
+    root.mainloop()
+
+
+def duties(percentages):
+    return [appmod.DUTY_CYCLE_LOOKUP[p] for p in percentages]
+
+
+def sim_board(chamber):
+    for number, ch in CHAMBER_OF_SIM_BOARD.items():
+        if ch == chamber:
+            return sim.board(number)
+    return sim.board(4)
+
+
+def index_of(chamber):
+    return app.chamber_to_board_idx[chamber]
+
+
+def set_entry(widget, value):
+    widget.delete(0, tk.END)
+    widget.insert(0, str(value))
+
+
+def set_levels(chamber, percentages):
+    i = index_of(chamber)
+    for channel, value in zip(CHANNELS, percentages):
+        set_entry(app.led_entries[(i, channel)], value)
+
+
+def ui_levels(chamber):
+    i = index_of(chamber)
+    return [app.led_entries[(i, c)].get() for c in CHANNELS]
+
+
+def enable_schedule(chamber, channel, on_hhmm, off_hhmm):
+    i = index_of(chamber)
+    set_entry(app.channel_time_entries[(i, channel, "on")], on_hhmm)
+    set_entry(app.channel_time_entries[(i, channel, "off")], off_hhmm)
+    app.channel_schedule_vars[(i, channel)].set(True)
+    app.update_channel_schedule(i, channel)
+
+
+def total_commands():
+    return sum(len(b.commands) for b in sim.boards)
+
+
+def errors_shown():
+    return [d for d in dialogs if d[0] == "showerror"]
+
+
+# --- Run ---
+serials = fake_board.mapped_serials([1, 2, 3]) + ["SIMUNMAPPED000001"]
+sim = fake_board.Simulator(serials, PORTS_FILE, log_path=SIM_LOG, echo=False)
+sim.start()
+
+root = tk.Tk()
+root.withdraw()
+app = appmod.LEDControlGUI(root)
+
+
+def scenario():
+    # 1. Scan at startup
+    ok = yield wait(lambda: len(app.boards) == 4 and not app.background_operations.get("scan"), 20)
+    found = [b.chamber_number for b in app.boards]
+    check("1 scan finds chambers 1-3 and gives the unmapped board a temporary ID",
+          ok and found[:3] == [1, 2, 3] and found[3] >= 1000, f"found {found}")
+
+    # 2. Apply one chamber
+    levels_1 = [10, 20, 30, 40, 50, 60]
+    set_levels(1, levels_1)
+    app.apply_board_settings(index_of(1))
+    ok = yield wait(lambda: sim_board(1).duties == duties(levels_1), 10)
+    check("2 Apply sends the right SETALL to that chamber only",
+          ok and sim_board(2).commands == [], f"chamber 1 got {sim_board(1).duties}")
+
+    # 3. Apply All, then All Lights OFF and ON
+    levels_2 = [5, 0, 70, 0, 0, 100]
+    levels_3 = [0, 0, 0, 0, 0, 1]
+    set_levels(2, levels_2)
+    set_levels(3, levels_3)
+    app.apply_all_settings()
+    ok = yield wait(lambda: sim_board(2).duties == duties(levels_2) and sim_board(3).duties == duties(levels_3)
+              and sim_board(1).duties == duties(levels_1), 10)
+    check("3a Apply All sends every chamber its values", ok, sim.status())
+    app.toggle_all_lights()
+    ok = yield wait(lambda: all(b.duties == [0] * 6 for b in sim.boards), 10)
+    check("3b All Lights OFF sets every channel to 0", ok, sim.status())
+    app.toggle_all_lights()
+    ok = yield wait(lambda: sim_board(1).duties == duties(levels_1) and sim_board(2).duties == duties(levels_2), 10)
+    check("3c All Lights ON restores the values", ok, sim.status())
+
+    # 4. Schedules: chamber 2 RED 08:00-20:00, BLUE overnight 20:00-08:00
+    set_clock("07:59")
+    enable_schedule(2, "RED", "0800", "2000")
+    enable_schedule(2, "BLUE", "2000", "0800")
+    ok = yield wait(lambda: sim_board(2).duties == duties([5, 0, 0, 0, 0, 100]), 10)
+    check("4a at 07:59 the daytime channel is off and the overnight one is on", ok, f"got {sim_board(2).duties}")
+    app.toggle_scheduler()
+    yield pause(0.5)
+    set_clock("08:00")
+    ok = yield wait(lambda: sim_board(2).duties == duties([5, 0, 70, 0, 0, 0]), 12)
+    check("4b at 08:00 the scheduler switches both", ok, f"got {sim_board(2).duties}")
+    set_clock("20:00")
+    ok = yield wait(lambda: sim_board(2).duties == duties([5, 0, 0, 0, 0, 100]), 15)
+    check("4c at 20:00 they switch back", ok, f"got {sim_board(2).duties}")
+    app.toggle_scheduler()
+    set_clock("12:00")
+
+    # 5. Fans
+    app.fan_speed_var.set("40")
+    app.apply_fan_settings()
+    ok = yield wait(lambda: all(b.fan == 40 for b in sim.boards), 10)
+    check("5a Apply Fans sets every fan to 40%", ok, sim.status())
+    app.toggle_all_fans()
+    ok = yield wait(lambda: all(b.fan == 0 for b in sim.boards), 10)
+    check("5b Turn Fans OFF sets every fan to 0%", ok, sim.status())
+    app.toggle_all_fans()
+    ok = yield wait(lambda: all(b.fan == 40 for b in sim.boards), 10)
+    check("5c Turn Fans ON sets them back to 40%", ok, sim.status())
+
+    # 6. Export, then Import
+    app.export_settings()
+    ok = yield wait(lambda: os.path.exists(EXPORT_FILE) and any(d[0] == "showinfo" for d in dialogs), 10)
+    exported = json.load(open(EXPORT_FILE)) if os.path.exists(EXPORT_FILE) else {}
+    ch1 = exported.get("chamber_1", {}).get("intensity", {})
+    check("6a Export writes the chamber values", ok and [ch1.get(c) for c in CHANNELS] == levels_1, str(ch1))
+    set_levels(1, [0] * 6)
+    app.import_settings()
+    ok = yield wait(lambda: ui_levels(1) == [str(v) for v in levels_1], 10)
+    red = app.channel_schedule_vars.get((index_of(2), "RED"))
+    check("6b Import puts the values and schedules back on screen",
+          ok and red is not None and red.get(), f"chamber 1 shows {ui_levels(1)}")
+    yield pause(1.0)
+
+    # 7. Rescan, then close
+    before = [list(b.duties) for b in sim.boards]
+    app.scan_boards()
+    ok = yield wait(lambda: len(app.boards) == 4 and not app.background_operations.get("scan"), 20)
+    yield pause(1.0)
+    check("7a Rescan finds the boards again and leaves their outputs alone",
+          ok and [b.duties for b in sim.boards] == before, sim.status())
+    count = total_commands()
+    app.on_closing()
+    time.sleep(1.0)
+    check("7b Closing the app sends nothing; boards keep their last values",
+          total_commands() == count and [b.duties for b in sim.boards] == before, sim.status())
+
+    check("8 no error dialogs appeared", not errors_shown(), str(errors_shown()))
+
+
+try:
+    run_in_mainloop(scenario())
+finally:
+    try:
+        root.destroy()
+    except tk.TclError:
+        pass
+    sim.stop()
+
+failed = [name for name, ok in results if not ok]
+print(f"\n{len(results) - len(failed)}/{len(results)} checks passed. Simulator log: {SIM_LOG}")
+sys.exit(1 if failed else 0)
