@@ -283,5 +283,84 @@ class DesiredState(unittest.TestCase):
         self.assertFalse(self.board.needs_sync())
 
 
+class SettingsFile(unittest.TestCase):
+    """The saved settings file: what is written, what is read back, what is refused."""
+    def setUp(self):
+        import tempfile
+        self.dir = tempfile.mkdtemp()
+        self.path = os.path.join(self.dir, "settings.json")
+
+    def tearDown(self):
+        import shutil
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    def chambers(self):
+        a = gui.default_chamber_settings(); a["intensity"]["RED"] = 40
+        a["schedule"]["RED"] = {"on_time": "20:00", "off_time": "06:30", "enabled": True}
+        return {3: a, 5: gui.default_chamber_settings(), 1000: gui.default_chamber_settings()}
+
+    def write(self, text):
+        with open(self.path, "w", encoding="utf-8") as f: f.write(text)
+
+    def test_round_trip_keeps_everything_but_temporary_ids(self):
+        fan = {"enabled": True, "speed": 45}
+        gui.save_settings_file(self.path, gui.build_settings_document(self.chambers(), False, True, fan))
+        loaded, problem = gui.load_settings_file(self.path)
+        self.assertIsNone(problem)
+        self.assertEqual(loaded["chambers"], {3: self.chambers()[3], 5: self.chambers()[5]})
+        self.assertEqual((loaded["master_on"], loaded["scheduler_running"], loaded["fan"]), (False, True, fan))
+        self.assertEqual(os.listdir(self.dir), ["settings.json"])  # no temporary file left
+
+    def test_saved_file_uses_the_export_layout(self):
+        doc = gui.build_settings_document(self.chambers(), True, False, None)
+        self.assertEqual(set(doc["chamber_3"]), {"intensity", "schedule"})
+        self.assertNotIn("fan", doc)
+        self.assertNotIn("chamber_1000", doc)
+
+    def test_missing_file_is_a_normal_first_start(self):
+        self.assertEqual(gui.load_settings_file(self.path), (None, None))
+
+    def test_corrupt_file_loads_nothing_and_is_kept_as_bad(self):
+        self.write('{"chamber_1": {"intens')
+        loaded, problem = gui.load_settings_file(self.path)
+        self.assertIsNone(loaded)
+        self.assertIn("could not be read", problem)
+        with open(self.path + ".bad", encoding="utf-8") as f:
+            self.assertEqual(f.read(), '{"chamber_1": {"intens')
+
+    def test_wrong_types_at_the_top_are_refused(self):
+        for text in ('[1, 2]', '{"master_on": "yes"}', '{"fan": {"enabled": true, "speed": 150}}'):
+            self.write(text)
+            self.assertIsNone(gui.load_settings_file(self.path)[0], text)
+
+    def test_one_bad_chamber_is_skipped_and_the_rest_load(self):
+        import json
+        doc = gui.build_settings_document(self.chambers(), True, False, None)
+        doc["chamber_5"]["intensity"]["RED"] = 101
+        doc["chamber_7"] = {"intensity": {}, "schedule": {}}
+        self.write(json.dumps(doc))
+        loaded, problem = gui.load_settings_file(self.path)
+        self.assertEqual(list(loaded["chambers"]), [3])
+        self.assertIn("chamber_5", problem); self.assertIn("chamber_7", problem)
+        self.assertTrue(os.path.exists(self.path + ".bad"))
+
+    def test_values_are_checked_strictly(self):
+        good = gui.build_settings_document(self.chambers(), True, False, None)["chamber_3"]
+        for change in (lambda c: c["intensity"].__setitem__("RED", True),
+                       lambda c: c["intensity"].__setitem__("RED", "40"),
+                       lambda c: c["intensity"].pop("UV"),
+                       lambda c: c["schedule"]["RED"].__setitem__("on_time", "25:00"),
+                       lambda c: c["schedule"]["RED"].__setitem__("enabled", 1)):
+            import copy
+            bad = copy.deepcopy(good); change(bad)
+            with self.assertRaises(ValueError):
+                gui.parse_chamber_settings(bad)
+
+    def test_save_replaces_the_old_file(self):
+        gui.save_settings_file(self.path, {"master_on": True})
+        gui.save_settings_file(self.path, {"master_on": False})
+        self.assertFalse(gui.load_settings_file(self.path)[0]["master_on"])
+
+
 if __name__ == "__main__":
     unittest.main()

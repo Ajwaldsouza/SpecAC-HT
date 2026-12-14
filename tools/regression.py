@@ -13,6 +13,8 @@ Exit status is 0 when every check passes.
 """
 import datetime as dt
 import json
+import signal
+import subprocess
 import os
 import sys
 import tempfile
@@ -189,6 +191,18 @@ def log_text():
         return f.read()
 
 
+def boards_idle():
+    return all(not (b._sync_queued or b._sync_running) and b.command_queue.empty() for b in app.boards)
+
+
+def read_saved():
+    try:
+        with open(appmod.SETTINGS_FILE, encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return None
+
+
 def total_commands():
     return sum(len(b.commands) for b in sim.boards)
 
@@ -293,7 +307,11 @@ def scenario():
     # 10. A board that stops answering: no popup, its own panel shows it, the log records it
     yield pause(1.0)
     for chamber, levels in ((1, levels_1), (2, levels_2), (3, levels_3)):
-        set_levels(chamber, levels)  # a rescan currently resets the screen to 0 (fixed in step 6)
+        set_levels(chamber, levels)  # settings survive the rescan in 7a, schedules from check 4 included,
+        for channel in CHANNELS:     # so clear those schedules and apply plain values first
+            app.channel_schedule_vars[(index_of(chamber), channel)].set(False)
+        app.apply_board_settings(index_of(chamber))
+    yield wait(lambda: [sim_board(c).duties for c in (1, 2, 3)] == [duties(levels_1), duties(levels_2), duties(levels_3)], 15)
     app.toggle_all_lights()  # off, so every chamber gets a command
     ok = yield wait(lambda: all(b.duties == [0] * 6 for b in sim.boards), 15)
     ok = ok and (yield wait(lambda: all(panel_text(c).startswith("OK") for c in (1, 2, 3)), 5))
@@ -437,6 +455,49 @@ def scenario():
     check("13d five Applies to a slow chamber end on the last value without sending all five",
           ok and sends <= 2, f"commands sent {sends}; got {sim_board(3).duties}")
 
+    # 14. Settings are saved on every applied change and survive a rescan
+    unmapped = next(b for b in app.boards if b.chamber_number >= appmod.TEMP_CHAMBER_START)
+    app.chamber_settings.pop(unmapped.chamber_number, None)  # as if never applied
+    sim.board(4).duties = [5] * 6  # running its own saved values
+    sent_4 = len(sim.board(4).commands)
+    app.toggle_all_lights(); yield wait(boards_idle, 15)  # OFF
+    off_ok = sim.board(4).duties == [0] * 6
+    sim.board(4).duties = [5] * 6
+    sent_4 = len(sim.board(4).commands)
+    app.toggle_all_lights(); yield wait(boards_idle, 15)  # ON
+    check("14h All Lights OFF darkens a chamber with no settings; ON does not send it zeros",
+          off_ok and sim.board(4).duties == [5] * 6 and len(sim.board(4).commands) == sent_4,
+          f"off ok {off_ok}; board 4 now {sim.board(4).duties}")
+    saved = read_saved()
+    check("14a every applied change is saved; unmapped boards are left out; no temporary file left",
+          saved is not None
+          and all(saved.get(f"chamber_{c}", {}).get("intensity") == app.chamber_settings[c]["intensity"]
+                  and saved[f"chamber_{c}"]["schedule"] == app.chamber_settings[c]["schedule"] for c in (1, 2, 3))
+          and not any(k.startswith("chamber_10") for k in saved)
+          and saved.get("master_on") is True and saved.get("fan") is not None
+          and not os.path.exists(appmod.SETTINGS_FILE + ".tmp"),
+          json.dumps(saved)[:300])
+
+    applied = {c: json.loads(json.dumps(app.chamber_settings[c])) for c in (1, 2, 3)}
+    app.scan_boards()
+    ok = yield wait(lambda: len(app.boards) == 4 and not app.background_operations.get("scan"), 20)
+    pending = appmod.UI_COLORS["pending"]
+    def screen_matches(c):
+        i = index_of(c)
+        return all(app.led_entries[(i, ch)].get() == str(applied[c]["intensity"][ch])
+                   and app.channel_schedule_vars[(i, ch)].get() == applied[c]["schedule"][ch]["enabled"]
+                   and app.channel_time_entries[(i, ch, "on")].get() == applied[c]["schedule"][ch]["on_time"].replace(":", "")
+                   and str(app.led_entries[(i, ch)].cget("foreground")) != pending for ch in CHANNELS)
+    check("14b a rescan keeps every chamber's settings and shows them, not zeros",
+          ok and all(screen_matches(c) for c in (1, 2, 3))
+          and all(app.chamber_settings[c] == applied[c] for c in (1, 2, 3)),
+          f"chamber 1 shows {ui_levels(1)}")
+
+    app.toggle_scheduler()  # running when the app goes away, so a restart must resume it
+    yield pause(1.0)
+    yield wait(boards_idle, 30)  # let the rescan's and scheduler's sends finish before 7b counts
+    saved_before_close = open(appmod.SETTINGS_FILE, encoding="utf-8").read()
+
     # 7b. Close the app
     final = [list(b.duties) for b in sim.boards]
     count = total_commands()
@@ -444,14 +505,109 @@ def scenario():
     time.sleep(1.0)
     check("7b Closing the app sends nothing; boards keep their last values",
           total_commands() == count and [b.duties for b in sim.boards] == final, sim.status())
+    check("7c closing leaves the saved settings as they were, the same as being killed",
+          open(appmod.SETTINGS_FILE, encoding="utf-8").read() == saved_before_close)
 
     check("8 no error dialogs appeared", not errors_shown(), str(errors_shown()))
     check("9 no Tk calls from background threads", not offthread_tk_calls,
           "; ".join(sorted(set(offthread_tk_calls))))
 
 
+# --- Phase 2: the real app as its own process: fresh start, kill -9, corrupt file ---
+APP = os.path.join(ROOT, "host", "led_control_gui.py")
+
+
+def start_app():
+    out = open(os.path.join(TMP, "app_process.log"), "a")
+    return subprocess.Popen([sys.executable, APP], env=dict(os.environ), stdout=out, stderr=subprocess.STDOUT)
+
+
+def kill_app(proc):
+    os.kill(proc.pid, signal.SIGKILL)  # no cleanup, no chance to save: like a crash or power cut
+    proc.wait(10)
+
+
+def poll(condition, timeout):
+    end = time.time() + timeout
+    while time.time() < end:
+        if condition():
+            return True
+        time.sleep(0.2)
+    return condition()
+
+
+def expected_outputs():
+    """What each mapped chamber should run now, from the saved file."""
+    doc = appmod.parse_settings_document(read_saved())
+    now = dt.datetime.now().strftime("%H:%M")
+    fan = doc["fan"]["speed"] if doc["fan"] and doc["fan"]["enabled"] else 0
+    return {c: (list(appmod.compute_duties(doc["chambers"][c], now, doc["master_on"])), fan) for c in (1, 2, 3)}
+
+
+def scramble():
+    """Change what the boards run, as if they lost their state while the app was away."""
+    for c in (1, 2, 3):
+        sim_board(c).duties = [7] * 6
+        sim_board(c).fan = 99
+
+
+def restored(expected):
+    return all([sim_board(c).duties, sim_board(c).fan] == [exp[0], exp[1]] for c, exp in expected.items())
+
+
+def process_phase():
+    expected = expected_outputs()
+    scramble()
+    unmapped_before = len(sim.board(4).commands)
+    log_start = len(log_text())
+    proc = start_app()
+    try:
+        ok = poll(lambda: restored(expected), 40)
+        later = log_text()[log_start:]
+        check("14c a fresh start sends every chamber its saved settings and resumes the scheduler",
+              ok and "Resuming the scheduler" in later and "Scheduler started." in later,
+              f"expected {expected}; got {[(sim_board(c).duties, sim_board(c).fan) for c in (1, 2, 3)]}")
+        check("14d a board with no saved settings (unmapped) is left alone",
+              len(sim.board(4).commands) == unmapped_before, sim.board(4).commands[-1:])
+    finally:
+        kill_app(proc)
+
+    check("14e after kill -9 the saved file is complete and readable", read_saved() is not None)
+    expected = expected_outputs()
+    scramble()
+    proc = start_app()
+    try:
+        ok = poll(lambda: restored(expected), 40)
+        check("14f after kill -9 and a restart every chamber gets its settings back", ok,
+              f"got {[(sim_board(c).duties, sim_board(c).fan) for c in (1, 2, 3)]}")
+    finally:
+        kill_app(proc)
+
+    garbage = '{"chamber_1": {"intensity": '  # cut off mid-write, as by a crash in older versions
+    with open(appmod.SETTINGS_FILE, "w", encoding="utf-8") as f:
+        f.write(garbage)
+    before = total_commands()
+    log_start = len(log_text())
+    proc = start_app()
+    try:
+        noticed = poll(lambda: "Saved settings could not be read" in log_text()[log_start:], 20)
+        time.sleep(10)  # scan, connect, and give it every chance to send something
+        bad = appmod.SETTINGS_FILE + ".bad"
+        check("14g a corrupt settings file: nothing is sent, the bad file is kept as .bad, the log says so",
+              noticed and total_commands() == before and os.path.exists(bad)
+              and open(bad, encoding="utf-8").read() == garbage,
+              f"noticed {noticed}; commands sent {total_commands() - before}; .bad exists {os.path.exists(bad)}")
+    finally:
+        kill_app(proc)
+
+
 try:
     run_in_mainloop(scenario())
+    try:
+        root.destroy()
+    except tk.TclError:
+        pass
+    process_phase()
 finally:
     try:
         root.destroy()

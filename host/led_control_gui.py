@@ -10,6 +10,7 @@ import os
 import re
 import logging
 import logging.handlers
+import shutil
 from serial.tools import list_ports # type: ignore
 from datetime import datetime # No need for timedelta here
 # Removed ThreadPoolExecutor from BoardConnection, using direct threads for simplicity now
@@ -203,6 +204,115 @@ def compute_duties(chamber_settings, now_hhmm, master_on):
         except (ValueError, TypeError): percent = 0
         duties[position] = DUTY_CYCLE_LOOKUP.get(percent, 0)
     return tuple(duties)
+
+
+# --- Saved Settings File ---
+# Every applied change is written to SETTINGS_FILE, so the app can carry on after a
+# restart, a crash or a power cut. Same per-chamber layout as Export ("chamber_N"),
+# so Import can read it too, plus the app-wide switches below.
+SETTINGS_FILE = os.path.join(DATA_DIR, "settings.json")
+SETTINGS_FORMAT = 1
+TEMP_CHAMBER_START = 1000  # unmapped boards get IDs from here; not stable between scans
+SETTINGS_GLOBAL_KEYS = ("format", "saved_at", "master_on", "scheduler_running", "fan")
+
+def _check_percent(value, what):
+    if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= 100:
+        raise ValueError(f"{what} must be a whole number 0-100, not {value!r}")
+    return value
+
+def parse_chamber_settings(cfg):
+    """A validated copy of one chamber's saved settings. Raises ValueError."""
+    if not isinstance(cfg, dict): raise ValueError("not an object")
+    intensity, schedule = cfg.get("intensity"), cfg.get("schedule")
+    if not isinstance(intensity, dict) or not isinstance(schedule, dict):
+        raise ValueError("needs 'intensity' and 'schedule'")
+    out = {"intensity": {}, "schedule": {}}
+    for channel in LED_CHANNEL_NAMES:
+        out["intensity"][channel] = _check_percent(intensity.get(channel), f"{channel} intensity")
+        sched = schedule.get(channel)
+        if not isinstance(sched, dict): raise ValueError(f"{channel} schedule missing")
+        on_t, off_t, enabled = sched.get("on_time"), sched.get("off_time"), sched.get("enabled")
+        if not (valid_hhmm(on_t) and valid_hhmm(off_t)) or not isinstance(enabled, bool):
+            raise ValueError(f"{channel} schedule invalid: {sched!r}")
+        out["schedule"][channel] = {"on_time": on_t, "off_time": off_t, "enabled": enabled}
+    return out
+
+def parse_settings_document(doc):
+    """Read a saved settings document. Raises ValueError if it is unusable as a
+    whole. Chambers with invalid data are left out and listed in 'problems'."""
+    if not isinstance(doc, dict): raise ValueError("the file does not hold a JSON object")
+    master_on = doc.get("master_on", True)
+    scheduler_running = doc.get("scheduler_running", False)
+    if not isinstance(master_on, bool) or not isinstance(scheduler_running, bool):
+        raise ValueError("master_on and scheduler_running must be true or false")
+    fan = doc.get("fan")
+    if fan is not None:
+        if not isinstance(fan, dict) or not isinstance(fan.get("enabled"), bool):
+            raise ValueError(f"fan settings invalid: {fan!r}")
+        fan = {"enabled": fan["enabled"], "speed": _check_percent(fan.get("speed"), "fan speed")}
+    chambers, problems = {}, []
+    for key, cfg in doc.items():
+        if key in SETTINGS_GLOBAL_KEYS: continue
+        match = CHAMBER_NUM_PATTERN.match(key)
+        if not match:
+            problems.append(f"{key}: not a chamber"); continue
+        number = int(match.group(1))
+        if number >= TEMP_CHAMBER_START:
+            problems.append(f"{key}: temporary ID, ignored"); continue
+        try: chambers[number] = parse_chamber_settings(cfg)
+        except ValueError as e: problems.append(f"{key}: {e}")
+    return {"chambers": chambers, "master_on": master_on, "scheduler_running": scheduler_running,
+            "fan": fan, "problems": problems}
+
+def build_settings_document(chamber_settings, master_on, scheduler_running, fan):
+    """The document saved to SETTINGS_FILE. Unmapped boards (temporary IDs) are left
+    out: their numbers can change between scans. fan is None until fans are set."""
+    doc = {"format": SETTINGS_FORMAT, "saved_at": datetime.now().isoformat(timespec="seconds"),
+           "master_on": bool(master_on), "scheduler_running": bool(scheduler_running)}
+    if fan is not None: doc["fan"] = dict(fan)
+    for number in sorted(c for c in chamber_settings if isinstance(c, int) and c < TEMP_CHAMBER_START):
+        cfg = chamber_settings[number]
+        entry = {"intensity": dict(cfg["intensity"]),
+                 "schedule": {cn: dict(cfg["schedule"][cn]) for cn in LED_CHANNEL_NAMES}}
+        if fan is not None: entry["fan"] = dict(fan)
+        doc[f"chamber_{number}"] = entry
+    return doc
+
+def save_settings_file(path, doc):
+    """Write doc to path so that a crash or power cut leaves either the old file or
+    the new one, never a half-written one: write a temporary file, flush it to
+    disk, then rename it over the old one."""
+    folder = os.path.dirname(path) or "."
+    os.makedirs(folder, exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(doc, f, indent=2, sort_keys=True)
+        f.flush(); os.fsync(f.fileno())
+    os.replace(tmp, path)
+    try:  # make the rename itself durable (POSIX; not possible on Windows)
+        fd = os.open(folder, os.O_RDONLY)
+        try: os.fsync(fd)
+        finally: os.close(fd)
+    except OSError: pass
+
+def load_settings_file(path):
+    """Returns (settings or None, problem text or None). A missing file is normal
+    on first start. An unreadable file is copied to <path>.bad for inspection and
+    None is returned, so the app starts with no instructions and sends nothing."""
+    if not os.path.exists(path): return None, None
+    try:
+        with open(path, encoding="utf-8") as f: loaded = parse_settings_document(json.load(f))
+    except (ValueError, OSError) as e:  # json.JSONDecodeError is a ValueError
+        try: shutil.copy2(path, path + ".bad")
+        except OSError: pass
+        return None, f"Saved settings could not be read ({e}). Nothing was sent; a copy is in {path}.bad"
+    problem = None
+    if loaded["problems"]:
+        try: shutil.copy2(path, path + ".bad")
+        except OSError: pass
+        problem = "Some saved chambers were skipped: " + "; ".join(loaded["problems"])
+    return loaded, problem
+# --- End Saved Settings File ---
 # --- End Chamber Settings Model ---
 
 
@@ -580,6 +690,8 @@ class LEDControlGUI:
         self.fans_on = False
         self.fan_speed_var = tk.StringVar(value="50")
         self.fan_button_var = tk.StringVar(value="Turn Fans ON") # **FIXED: Initialize fan_button_var**
+        self.fan_applied_speed = None  # last fan speed sent with fans on; None until fans are set
+        self.resume_scheduler = False  # start the scheduler after the first scan (it was running when saved)
         self.chamber_settings = {}  # chamber number -> applied settings (see Chamber Settings Model)
         self.channel_time_entries = {}
         self.channel_schedule_vars = {}
@@ -611,11 +723,13 @@ class LEDControlGUI:
 
         # --- Initialize GUI ---
         self.create_gui()
+        load_problem = self.load_saved_settings()
         self.initialize_port_cache() # Cache ports after GUI exists
         self.process_gui_queue() # Start queue processing
         self.reconcile_timer = self.root.after(TIMINGS['reconcile'], self.reconcile_boards)
         self.scan_boards() # Start initial scan
         self.set_status("Ready.")
+        if load_problem: self.set_status(load_problem, is_error=True)
 
     def setup_styles(self):
         """Setup and cache TTK styles"""
@@ -895,7 +1009,7 @@ class LEDControlGUI:
         self.board_status_labels.clear(); self.board_failing_since.clear()
         self.channel_schedule_vars.clear(); self.channel_schedule_frames.clear()
         self.chamber_to_board_idx.clear(); self.serial_to_board_idx.clear()
-        self.chamber_settings.clear(); self.last_schedule_state.clear()
+        self.last_schedule_state.clear()  # chamber_settings is kept: it is keyed by chamber number
 
         if not self.boards:
             self.update_page_display(); return
@@ -920,8 +1034,6 @@ class LEDControlGUI:
         pad = self.board_layout['padding']
         cols_per_page = self.board_layout['cols_per_page']
         boards_per_page = self.boards_per_page
-        default_on_time_hhmm = DEFAULT_ON_TIME.replace(":", "") # Shown as HHMM
-        default_off_time_hhmm = DEFAULT_OFF_TIME.replace(":", "")
 
         # --- Create Frames ---
         for i, board in enumerate(self.boards):
@@ -929,7 +1041,7 @@ class LEDControlGUI:
             serial_num = board.serial_number
             if chamber_num is not None: self.chamber_to_board_idx[chamber_num] = i
             if serial_num is not None: self.serial_to_board_idx[serial_num] = i
-            self.chamber_settings[chamber_num] = default_chamber_settings()
+            shown = self.chamber_settings.get(chamber_num) or default_chamber_settings()  # what the screen starts with
 
             page_id = i // boards_per_page
             if page_id not in self.page_frames: continue
@@ -954,7 +1066,7 @@ class LEDControlGUI:
                 color_bg = LED_COLORS.get(channel_name, "#CCCCCC")
                 tk.Frame(channel_frame, width=15, height=15, relief=tk.SUNKEN, borderwidth=1, bg=color_bg).grid(column=0, row=0, padx=(0, 5), sticky=tk.W)
                 ttk.Label(channel_frame, text=f"{channel_name}:", width=8, anchor=tk.W).grid(column=1, row=0, sticky=tk.W)
-                value_var = tk.StringVar(value="0")
+                value_var = tk.StringVar(value=str(shown["intensity"][channel_name]))
                 entry = ttk.Entry(channel_frame, width=entry_width, textvariable=value_var, validate='key', validatecommand=validate_percent_cmd, font=font_normal)
                 entry.grid(column=2, row=0, sticky=tk.W, padx=2)
                 self.led_entries[(i, channel_name)] = entry
@@ -967,20 +1079,20 @@ class LEDControlGUI:
                 self.channel_schedule_frames[(i, channel_name)] = schedule_frame
 
                 ttk.Label(schedule_frame, text="On:", font=font_sched_label).grid(column=0, row=0, padx=(5, 2), pady=1, sticky=tk.W)
-                on_time_var = tk.StringVar(value=default_on_time_hhmm)
+                on_time_var = tk.StringVar(value=shown["schedule"][channel_name]["on_time"].replace(":", ""))
                 on_time_entry = ttk.Entry(schedule_frame, width=time_entry_width, textvariable=on_time_var, font=font_sched_entry, validate='key', validatecommand=validate_time_cmd)
                 on_time_entry.grid(column=1, row=0, padx=(0, 5), pady=0)
                 self.channel_time_entries[(i, channel_name, "on")] = on_time_entry
                 on_time_var.trace_add("write", lambda *_, b=i, c=channel_name, v=on_time_var: self.refresh_edit_colours(b, c))
 
                 ttk.Label(schedule_frame, text="Off:", font=font_sched_label).grid(column=0, row=1, padx=(5, 2), pady=1, sticky=tk.W)
-                off_time_var = tk.StringVar(value=default_off_time_hhmm)
+                off_time_var = tk.StringVar(value=shown["schedule"][channel_name]["off_time"].replace(":", ""))
                 off_time_entry = ttk.Entry(schedule_frame, width=time_entry_width, textvariable=off_time_var, font=font_sched_entry, validate='key', validatecommand=validate_time_cmd)
                 off_time_entry.grid(column=1, row=1, padx=(0, 5), pady=0)
                 self.channel_time_entries[(i, channel_name, "off")] = off_time_entry
                 off_time_var.trace_add("write", lambda *_, b=i, c=channel_name, v=off_time_var: self.refresh_edit_colours(b, c))
 
-                schedule_var = tk.BooleanVar(value=False) # Default disabled
+                schedule_var = tk.BooleanVar(value=shown["schedule"][channel_name]["enabled"])
                 schedule_check = ttk.Checkbutton(schedule_frame, text="En", variable=schedule_var, command=lambda b=i, c=channel_name: self.update_channel_schedule(b, c))
                 schedule_check.grid(column=2, row=0, rowspan=2, padx=(0, 5), pady=0, sticky=tk.W)
                 self.channel_schedule_vars[(i, channel_name)] = schedule_var
@@ -1007,7 +1119,12 @@ class LEDControlGUI:
         self.master_button_var.set("All Lights OFF" if self.master_on else "All Lights ON")
         status_msg = self.cmd_messages['lights_on'] if self.master_on else self.cmd_messages['lights_off']
         self.set_status(status_msg + "...")
-        self.apply_settings_to_multiple_boards(range(len(self.boards)))
+        # OFF darkens every chamber. ON restores chambers that have settings; a chamber
+        # the app has never been given values for is not sent zeros.
+        targets = [i for i, b in enumerate(self.boards)
+                   if not self.master_on or b.chamber_number in self.chamber_settings]
+        self.apply_settings_to_multiple_boards(targets)
+        self.save_settings()
 
     def toggle_scheduler(self):
         """Enable or disable the scheduler globally."""
@@ -1018,11 +1135,13 @@ class LEDControlGUI:
             if self.adaptive_check_timer: self.root.after_cancel(self.adaptive_check_timer)
             self.adaptive_check_timer = None
             log.info("Scheduler stopped.")
+            self.save_settings()
         else:
             self.scheduler_running = True
             self.scheduler_button_var.set("Stop Scheduler")
             self.set_status(self.cmd_messages['scheduler_start'])
             log.info("Scheduler started.")
+            self.save_settings()
             self.schedule_check() # Start first check
 
     def start_scheduler(self):
@@ -1085,6 +1204,8 @@ class LEDControlGUI:
         self.background_operations['scan'] = True
         boards_to_disconnect = self.boards
         self.boards = []
+        for number in [c for c in self.chamber_settings if c >= TEMP_CHAMBER_START]:
+            del self.chamber_settings[number]  # temporary IDs may go to a different board next scan
         self._clear_gui_elements()
         threading.Thread(target=self._disconnect_all_boards_async,
                          args=(boards_to_disconnect,), daemon=True).start()
@@ -1106,7 +1227,7 @@ class LEDControlGUI:
         self.board_status_labels.clear(); self.board_failing_since.clear()
         self.channel_schedule_vars.clear(); self.channel_schedule_frames.clear()
         self.chamber_to_board_idx.clear(); self.serial_to_board_idx.clear()
-        self.chamber_settings.clear(); self.last_schedule_state.clear()
+        self.last_schedule_state.clear()
         self.update_page_display()
 
     def _start_scan_worker(self):
@@ -1170,6 +1291,7 @@ class LEDControlGUI:
         if not self.boards: messagebox.showwarning("No Boards", "No boards available."); return
         problems = [p for p in (self.commit_screen_to_settings(i) for i in range(len(self.boards))) if p]
         self.apply_settings_to_multiple_boards(range(len(self.boards)))
+        self.save_settings()
         if problems:
             messagebox.showerror("Some chambers not updated",
                                  "\n".join(problems) + "\n\nTimes must be four digits (HHMM). These chambers keep their previous settings.")
@@ -1196,6 +1318,7 @@ class LEDControlGUI:
         chamber = self.boards[board_idx].chamber_number or (board_idx + 1)
         self.set_status(f"Applying settings to Chamber {chamber}...")
         self.apply_settings_to_multiple_boards([board_idx])
+        self.save_settings()
 
     def commit_screen_to_settings(self, board_idx):
         """Copy one chamber's intensities, schedule times and En boxes from the screen
@@ -1233,8 +1356,7 @@ class LEDControlGUI:
         """Colour one channel's entries: red for an invalid time, the pending colour
         for an edit that differs from the applied settings, normal otherwise."""
         if not 0 <= board_idx < len(self.boards): return
-        settings = self.chamber_settings.get(self.boards[board_idx].chamber_number)
-        if not settings: return
+        settings = self.chamber_settings.get(self.boards[board_idx].chamber_number) or default_chamber_settings()
         normal, pending, error = self.cached_colors['normal'], self.cached_colors['pending'], self.cached_colors['error']
         try:
             entry = self.led_entries.get((board_idx, channel))
@@ -1269,7 +1391,10 @@ class LEDControlGUI:
         if target_on: msg += f" at {speed}%..."
         self.set_status(msg)
         speed_cmd = speed if target_on else 0
+        if target_on: self.fan_applied_speed = speed
+        elif self.fan_applied_speed is None: self.fan_applied_speed = 50
         for i, board in enumerate(self.boards): board.set_fan_speed_command(speed_cmd, i)
+        self.save_settings()
 
     def apply_fan_settings(self):
         """Apply the fan speed from the UI to all boards."""
@@ -1280,7 +1405,9 @@ class LEDControlGUI:
         except ValueError: messagebox.showerror("Invalid Speed", "Speed must be a number."); return
         self.fans_on = (speed > 0); self.fan_button_var.set("Turn Fans OFF" if self.fans_on else "Turn Fans ON")
         self.set_status(f"Setting all fans to {speed}%...")
+        self.fan_applied_speed = speed if speed > 0 else (self.fan_applied_speed or 50)
         for i, board in enumerate(self.boards): board.set_fan_speed_command(speed, i)
+        self.save_settings()
 
     def export_settings(self):
         """Export current settings to a JSON file"""
@@ -1340,6 +1467,7 @@ class LEDControlGUI:
         applied = 0; skipped = set(); fan_found = False; error = None; fan_ui_updated = False
         try:
             for key, cfg in imported_settings.items():
+                if key in SETTINGS_GLOBAL_KEYS: continue  # app-wide keys of a saved settings file
                 match = CHAMBER_NUM_PATTERN.match(key)
                 idx = self.chamber_to_board_idx.get(int(match.group(1))) if match else None
                 if idx is None or idx >= len(self.boards): skipped.add(key); continue
@@ -1439,12 +1567,63 @@ class LEDControlGUI:
             action = "enabled" if is_enabled else "disabled"
             self.set_status(f"Schedule {action} for {chamber}-{channel_name}")
             self.apply_settings_to_multiple_boards([board_idx])
+            self.save_settings()
         except tk.TclError: log.warning(f"Warn: Widget error updating schedule {board_idx}-{channel_name}")
         except Exception as e: log.error(f"Error updating schedule {board_idx}-{channel_name}: {e}")
 
     def is_time_between(self, check_time_str, start_time_str_hhmm, end_time_str_hhmm):
         """Check if check_time (HH:MM) is between start/end (HH:MM) (exclusive end)."""
         return time_in_window(check_time_str, start_time_str_hhmm, end_time_str_hhmm)
+
+    def load_saved_settings(self):
+        """At startup: take over the saved settings (before the first scan).
+        Returns a problem text for the status bar, or None."""
+        loaded, problem = load_settings_file(SETTINGS_FILE)
+        if problem: log.error(problem)
+        if loaded is None:
+            if not problem: log.info(f"No saved settings yet ({SETTINGS_FILE}); boards are left as they are.")
+            return problem
+        self.chamber_settings.update(loaded["chambers"])
+        self.master_on = loaded["master_on"]
+        self.master_button_var.set("All Lights OFF" if self.master_on else "All Lights ON")
+        if loaded["fan"]:
+            self.fans_on = loaded["fan"]["enabled"]
+            self.fan_applied_speed = loaded["fan"]["speed"]
+            self.fan_speed_var.set(str(self.fan_applied_speed))
+            self.fan_button_var.set("Turn Fans OFF" if self.fans_on else "Turn Fans ON")
+        self.resume_scheduler = loaded["scheduler_running"]
+        log.info(f"Loaded saved settings: chambers {sorted(loaded['chambers'])}, lights "
+                 f"{'on' if self.master_on else 'OFF'}, fans {loaded['fan']}, scheduler "
+                 f"{'running' if self.resume_scheduler else 'stopped'}.")
+        return problem
+
+    def save_settings(self):
+        """Write the applied settings to SETTINGS_FILE (after every applied change)."""
+        fan = None
+        if self.fan_applied_speed is not None:
+            fan = {"enabled": bool(self.fans_on), "speed": int(self.fan_applied_speed)}
+        doc = build_settings_document(self.chamber_settings, self.master_on, self.scheduler_running, fan)
+        try:
+            save_settings_file(SETTINGS_FILE, doc)
+        except (OSError, TypeError, ValueError) as e:
+            log.error(f"Could not save settings to {SETTINGS_FILE}: {e}")
+            self.set_status(f"Could not save settings: {e}", is_error=True)
+
+    def resume_boards(self):
+        """After a scan (startup or rescan): send each chamber what it should have.
+        Chambers with no saved settings are left alone, unless All Lights is OFF,
+        which holds every chamber dark. The saved fan speed goes to every mapped
+        chamber; unmapped boards (temporary IDs) get no fan command."""
+        targets = [i for i, b in enumerate(self.boards)
+                   if not self.master_on or b.chamber_number in self.chamber_settings]
+        if targets:
+            log.info(f"Sending saved settings to chambers {[self.boards[i].chamber_number for i in targets]}")
+            self.apply_settings_to_multiple_boards(targets)
+        if self.fan_applied_speed is not None:  # fans: mapped chambers only, like the LED settings
+            speed = self.fan_applied_speed if self.fans_on else 0
+            for i, board in enumerate(self.boards):
+                if board.chamber_number is not None and board.chamber_number < TEMP_CHAMBER_START:
+                    board.set_fan_speed_command(speed, i)
 
     def reconcile_boards(self):
         """Every TIMINGS['reconcile'] ms: resend to any board that has not confirmed
@@ -1503,8 +1682,11 @@ class LEDControlGUI:
                     self.boards = action.boards if not action.error else []
                     if action.error: messagebox.showerror("Scan Error", action.error); self.set_status(f"Scan Error: {action.error}", True)
                     self.create_board_frames() # Recreate GUI
-                    if self.boards and not self.master_on:
-                        self.apply_all_settings()
+                    self.resume_boards()
+                    if self.resume_scheduler:
+                        self.resume_scheduler = False
+                        log.info("Resuming the scheduler (it was running when settings were saved).")
+                        self.start_scheduler()
                     if not action.error: self.set_status(f"Scan complete: Found {len(self.boards)} board(s).")
                 elif isinstance(action, CommandComplete): self._handle_command_result(action)
                 elif isinstance(action, FileOperationComplete):
