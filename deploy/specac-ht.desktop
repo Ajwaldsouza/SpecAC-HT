@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=SpecAC-HT
+Comment=Growth chamber LED and fan control
+# Template: deploy/install_autostart.sh fills in the repository location and installs it
+Exec=@REPO@/deploy/start_specac.sh
+Path=@REPO@
+Terminal=false
+X-GNOME-Autostart-enabled=true
