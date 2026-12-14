@@ -49,7 +49,6 @@ TIMINGS = {
     'serial_timeout': 1.0,        # Serial read/write timeout
     'serial_retry_delay': 0.5,    # Base delay between serial retries
     'queue_check_interval': 100,  # ms between checking the GUI queue
-    'apply_batch_delay': 0.02     # Small delay between queuing apply commands in a batch
 }
 CMD_MESSAGES = {
     'scan_start': "Scanning for boards...", 'scan_complete': "Board scan complete",
@@ -348,7 +347,6 @@ class LEDControlGUI:
         self.chamber_to_board_idx = {}
         self.serial_to_board_idx = {}
         self.master_on = True
-        self.saved_values = {}
         self.fans_on = False
         self.fan_speed_var = tk.StringVar(value="50")
         self.fan_button_var = tk.StringVar(value="Turn Fans ON") # **FIXED: Initialize fan_button_var**
@@ -775,10 +773,7 @@ class LEDControlGUI:
         self.master_button_var.set("All Lights OFF" if self.master_on else "All Lights ON")
         status_msg = self.cmd_messages['lights_on'] if self.master_on else self.cmd_messages['lights_off']
         self.set_status(status_msg + "...")
-        if self.master_on: self.apply_all_settings()
-        else:
-            # print(f"Master Toggle OFF: Queuing OFF command for {len(self.boards)} boards.") # Less verbose
-            for idx, board in enumerate(self.boards): board.send_led_command(ZERO_DUTY_CYCLES, idx)
+        self.apply_all_settings()
 
     def toggle_scheduler(self):
         """Enable or disable the scheduler globally."""
@@ -855,16 +850,18 @@ class LEDControlGUI:
         # print("Starting board scan...") # Less verbose
         self.set_status(self.cmd_messages['scan_start'])
         self.background_operations['scan'] = True
-        threading.Thread(target=self._disconnect_all_boards_async, daemon=True).start()
+        boards_to_disconnect = self.boards
+        self.boards = []
+        self._clear_gui_elements()
+        threading.Thread(target=self._disconnect_all_boards_async,
+                         args=(boards_to_disconnect,), daemon=True).start()
 
-    def _disconnect_all_boards_async(self):
+    def _disconnect_all_boards_async(self, boards_to_disconnect):
         """Helper to disconnect all current boards."""
         # print("Disconnecting existing boards...") # Less verbose
-        boards_to_disconnect = list(self.boards); self.boards = []
         threads = [threading.Thread(target=b.cleanup, name=f"Disc-{b.port}") for b in boards_to_disconnect]
         for t in threads: t.start()
-        for t in threads: t.join(timeout=1.5) # Reduced timeout
-        self.root.after(0, self._clear_gui_elements)
+        for t in threads: t.join()  # Release the old ports before rediscovering them.
         self.root.after(10, self._start_scan_worker)
 
     def _clear_gui_elements(self):
@@ -876,7 +873,6 @@ class LEDControlGUI:
         self.channel_schedule_vars.clear(); self.channel_schedule_frames.clear()
         self.chamber_to_board_idx.clear(); self.serial_to_board_idx.clear()
         self.channel_schedules.clear(); self.last_schedule_state.clear()
-        self.master_on = True; self.master_button_var.set("All Lights OFF"); self.saved_values = {}
         self.update_page_display()
 
     def _start_scan_worker(self):
@@ -944,86 +940,29 @@ class LEDControlGUI:
     def apply_all_settings(self):
         """Apply current UI settings to all connected boards."""
         if not self.boards: messagebox.showwarning("No Boards", "No boards available."); return
-        board_indices = list(range(len(self.boards)))
-        if not board_indices: return
-        if self.background_operations.get('apply_all'): self.set_status("Apply all already running..."); return
-        self.set_status(self.cmd_messages['apply_start'] + f" to {len(board_indices)} boards...")
-        self.background_operations['apply_all'] = True
-        threading.Thread(target=self._apply_settings_to_multiple_worker, args=(list(board_indices), True), daemon=True, name="ApplyAll").start()
+        self.apply_settings_to_multiple_boards(range(len(self.boards)))
 
     def apply_settings_to_multiple_boards(self, board_indices):
-         """Helper to apply settings to a list of board indices."""
-         valid_indices = [idx for idx in board_indices if 0 <= idx < len(self.boards)]
-         if not valid_indices: return
-         self.set_status(f"Applying settings to {len(valid_indices)} boards...")
-         threading.Thread(target=self._apply_settings_to_multiple_worker, args=(valid_indices, False), daemon=True, name=f"ApplySome").start()
-
-    def _apply_settings_to_multiple_worker(self, board_indices, is_apply_all):
-        """Background worker for applying settings."""
-        num_boards = len(board_indices); processed_count = 0
-        all_ui_percentages = {}; collect_result = {'data': {}, 'error': None, 'complete': False} # Store percentages now
-
-        # **MODIFIED: Collect percentages, not duty cycles**
-        def collect_batch_ui_data():
-            batch_data = {}
-            try:
-                for idx in board_indices:
-                    if idx >= len(self.boards): continue
-                    board_data = {cn: 0 for cn in LED_CHANNEL_NAMES} # Pre-fill with 0 percentages
-                    for channel_name in LED_CHANNEL_NAMES:
-                        entry = self.led_entries.get((idx, channel_name))
-                        if entry:
-                             try:
-                                  if entry.winfo_exists():
-                                       val = int(entry.get())
-                                       if 0 <= val <= 100: board_data[channel_name] = val # Store percentage
-                             except (ValueError, tk.TclError): pass
-                    batch_data[idx] = board_data
-                collect_result['data'] = batch_data
-            except Exception as e: collect_result['error'] = f"Error collecting UI data: {e}"
-            finally: collect_result['complete'] = True
-        self.root.after(0, collect_batch_ui_data)
-        timeout = time.time() + 2.0 # Shorter timeout
-        while not collect_result['complete'] and time.time() < timeout: time.sleep(0.01)
-        if not collect_result['complete'] or collect_result['error']:
-             error_msg = collect_result['error'] or "Timeout collecting UI data."
-             print(f"Apply Worker Error: {error_msg}")
-             self.gui_queue.put(StatusUpdate(error_msg, is_error=True))
-             if is_apply_all: self.root.after(0, lambda: self.background_operations.pop('apply_all', None))
-             return
-        all_ui_percentages = collect_result['data'] # Now holds percentages
-
-        try:
-            current_time_hhmm = datetime.now().strftime("%H:%M")
-            for board_idx in board_indices:
-                if board_idx not in all_ui_percentages or board_idx >= len(self.boards): continue
-                board = self.boards[board_idx]
-                ui_percentages = all_ui_percentages[board_idx] # Get collected percentages
-                final_duties = list(ZERO_DUTY_CYCLES)
-                for channel_idx, channel_name in enumerate(LED_CHANNEL_NAMES):
-                    sched_info = self.channel_schedules.get(board_idx, {}).get(channel_name, {})
-                    apply_ui_value = True # Default
-                    if sched_info.get("enabled"):
-                        on_t = sched_info.get("on_time", ""); off_t = sched_info.get("off_time", "")
-                        if self.validate_internal_time_format(on_t) and self.validate_internal_time_format(off_t):
-                            if not self.is_time_between(current_time_hhmm, on_t, off_t):
-                                apply_ui_value = False # Scheduled OFF
-                    if apply_ui_value:
-                        percentage = ui_percentages.get(channel_name, 0) # Get percentage
-                        final_duties[channel_idx] = self.duty_cycle_from_percentage(percentage) # Convert here
-                    # else: final_duties remains 0
-
-                board.send_led_command(final_duties, board_idx)
-                processed_count += 1
-                time.sleep(TIMINGS['apply_batch_delay'])
-        except Exception as e:
-             print(f"Error in apply worker loop: {e}")
-             self.gui_queue.put(StatusUpdate(f"Error applying settings: {e}", True))
-        finally:
-            if is_apply_all:
-                 self.root.after(0, lambda: self.background_operations.pop('apply_all', None))
-                 final_msg = f"Finished queuing settings for {processed_count}/{num_boards} boards."
-                 self.gui_queue.put(StatusUpdate(final_msg))
+        """Queue outputs in UI event order. Each board performs serial I/O on its own thread."""
+        current_time = datetime.now().strftime("%H:%M")
+        for idx in board_indices:
+            if not 0 <= idx < len(self.boards):
+                continue
+            duties = list(ZERO_DUTY_CYCLES)
+            if self.master_on:
+                schedules = self.channel_schedules.get(idx, {})
+                for channel, position in LED_CHANNELS.items():
+                    schedule = schedules.get(channel, {})
+                    if schedule.get("enabled"):
+                        start = schedule.get("on_time")
+                        end = schedule.get("off_time")
+                        if self.validate_internal_time_format(start) and self.validate_internal_time_format(end):
+                            if not self.is_time_between(current_time, start, end):
+                                continue
+                    entry = self.led_entries.get((idx, channel))
+                    if entry and entry.winfo_exists():
+                        duties[position] = self.duty_cycle_from_percentage(entry.get())
+            self.boards[idx].send_led_command(duties, idx)
 
     def apply_board_settings(self, board_idx):
         """Apply settings for a specific board (called by button)."""
@@ -1282,6 +1221,8 @@ class LEDControlGUI:
                     self.boards = action.boards if not action.error else []
                     if action.error: messagebox.showerror("Scan Error", action.error); self.set_status(f"Scan Error: {action.error}", True)
                     self.create_board_frames() # Recreate GUI
+                    if self.boards and not self.master_on:
+                        self.apply_all_settings()
                     if not action.error: self.set_status(f"Scan complete: Found {len(self.boards)} board(s).")
                 elif isinstance(action, CommandComplete):
                     if action.board_idx >= len(self.boards): continue
@@ -1336,7 +1277,7 @@ class LEDControlGUI:
 
     def duty_cycle_from_percentage(self, percentage):
         """Convert percentage (0-100) to duty cycle (0-4095)."""
-        try: percentage = max(0, min(100, int(percentage)))
+        try: percentage = int(percentage)
         except (ValueError, TypeError): percentage = 0
         return DUTY_CYCLE_LOOKUP.get(percentage, 0)
 

@@ -4,7 +4,11 @@
 
 ## **Overview**
 
-SpecAC-HT is a comprehensive lighting and environmental control system designed for plant growth chambers. This system allows precise control of LED lighting spectra and environmental conditions through an intuitive GUI interface.
+SpecAC-HT controls six LED channels and a fan in each plant growth chamber. The Tkinter desktop app maps USB serial numbers to chamber numbers and runs the lighting schedules using the host computer’s local clock.
+
+When you apply a setting, the app converts each channel’s percentage to a duty value from 0 to 4095. It queues one `SETALL` command with all six values on that chamber’s serial connection. The RP2040 firmware writes those values to the PCA9685 over I²C. A separate `FAN_SET` command controls the fan PWM output on the RP2040.
+
+The firmware saves the most recent LED and fan outputs on the board and restores them on boot. Closing the desktop app stops schedule changes and leaves the last outputs in effect. Scanning rebuilds the desktop controls with default values, so export your settings before rescanning if you want to reuse them. A fresh scan displays editable setpoints initialized to zero for all six LED channels.
 
 ### Features
 
@@ -52,23 +56,23 @@ SpecAC-HT is a comprehensive lighting and environmental control system designed 
 
 1. Clone the repository
     
-    ```r
+    ```sh
     git clone https://github.com/Ajwaldsouza/SpecAC-HT.git
     cd SpecAC-HT
     ```
     
-2. Install the required Python packages:
+2. Use a Python installation with Tkinter support. Install pySerial with the interpreter you will use to start the app.
     
-    ```r
-       pip install tkinter pyserial
+    ```sh
+    python3 -m pip install pyserial
     ```
     
 3. Update the chamber-to-serial mapping (if needed):
     - Edit `microcontroller/microcontroller_serial.txt` to match your chamber numbering
 4. Launch the control software:
     
-    ```r
-    python3 host/led_control_gui.py
+    ```sh
+    python3 host/led_control_gui.py
     ```
     
 
@@ -77,31 +81,32 @@ SpecAC-HT is a comprehensive lighting and environmental control system designed 
 ### Initial Setup
 
 1. Start the LED Control GUI application
-2. Click "Scan for Boards" to detect all connected chambers
+2. The app scans at startup. Click "Scan" to repeat discovery
 3. The interface will show each detected chamber with individual controls
 
 ### Controlling LEDs
 
 1. For each chamber, adjust the intensity (0-100%) for each LED channel
 2. Click "Apply" to send the settings to that chamber
-3. Use "Apply All Settings" to update all chambers at once
+3. Use "Apply All" to update all chambers at once
+4. Click "All Lights OFF" to hold every LED channel at zero, including during scheduled changes and rescans. Click "All Lights ON" to reapply the current entries and schedule windows
 
 ### Scheduling
 
-1. Set ON and OFF times for each chamber (24-hour format)
-2. Check "Enable Scheduling" to activate automatic control
-3. The system will automatically adjust lighting based on the schedule
+1. Enter the ON and OFF times for a channel as four digits (for example, `2000` and `0800` for an overnight window)
+2. Check "En" to use that channel’s times. The app reads the times when you toggle this checkbox
+3. Click "Start Scheduler" and leave the app running for automatic transitions. The ON minute is included and the OFF minute is excluded. Equal times select the full day
 
 ### Fan Control
 
 1. Adjust the fan speed percentage in the "Fan Controls" section
-2. Click "Apply Fan Settings" to update all chambers
+2. Click "Apply Fans" to update all chambers
 3. Use "Turn Fans ON/OFF" to toggle all fans
 
 ### Saving/Loading Settings
 
-1. Use "Export Settings" to save the current configuration
-2. Use "Import Settings" to load a previously saved configuration
+1. Use "Export" to save the current configuration
+2. Use "Import" to load a previously saved configuration
 
 ## **Project Structure**
 
