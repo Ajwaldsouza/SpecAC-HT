@@ -52,6 +52,7 @@ TIMINGS = {
     'serial_timeout': 1.0,        # Serial read/write timeout
     'serial_retry_delay': 0.5,    # Base delay between serial retries
     'queue_check_interval': 100,  # ms between checking the GUI queue
+    'reconcile': 30000,           # ms between resends to boards that have not confirmed their values
 }
 CMD_MESSAGES = {
     'scan_start': "Scanning for boards...", 'scan_complete': "Board scan complete",
@@ -247,6 +248,7 @@ class BoardConnection:
     """
     CMD_SETALL = "SETALL"
     CMD_FAN_SET = "FAN_SET"
+    CMD_SYNC = "SYNC"  # queue item: send whatever is desired and not yet confirmed
     RESP_OK = b"OK" # Use bytes for direct comparison
     RESP_ERR_PREFIX = b"ERR:" # Use bytes
     MAX_RETRIES = 2 # Slightly fewer retries for faster failure
@@ -264,7 +266,17 @@ class BoardConnection:
         self.last_error = ""
         self.fan_speed = 0
         self.fan_enabled = False
-        self.lock = threading.RLock() # Lock for accessing shared resources (serial_conn, state)
+        self.lock = threading.RLock() # Held for the whole of serial I/O (connect, send, retries)
+        # Desired vs confirmed values. The GUI sets what each board should have; the
+        # board's thread sends it and records what the board confirmed with OK.
+        # None means no instruction yet: the board is left alone (it keeps running
+        # the values it saved itself). Guarded by state_lock, which is never held
+        # during serial I/O, so the GUI thread never waits on a slow board.
+        self.state_lock = threading.Lock()
+        self.desired_leds = None; self.confirmed_leds = None; self._force_leds = False
+        self.desired_fan = None; self.confirmed_fan = None; self._force_fan = False
+        self._sync_queued = False   # a SYNC item is waiting in the queue
+        self._sync_running = False  # a SYNC is being sent now
         self.command_queue = queue.Queue()
         self.command_processor_thread = None
         self.stop_event = threading.Event()
@@ -408,7 +420,7 @@ class BoardConnection:
                 command_str = f"{self.CMD_FAN_SET} {args}"
                 success, message = self._send_receive_command(command_str)
                 if success: # Update internal state only on success
-                    with self.lock:
+                    with self.state_lock:
                         self.fan_speed = args
                         self.fan_enabled = args > 0
         except Exception as e:
@@ -426,6 +438,35 @@ class BoardConnection:
 
         # Report result via GUI Queue
         self.gui_queue.put(CommandComplete(self, command_type, success, message))
+        return success
+
+    def _take_pending(self, kind):
+        """(state_lock held) The value of 'leds' or 'fan' to send now, or None.
+        Sends when asked explicitly (forced) or when the board has not confirmed it."""
+        desired = getattr(self, f"desired_{kind}")
+        if desired is None: return None
+        if getattr(self, f"_force_{kind}") or desired != getattr(self, f"confirmed_{kind}"):
+            setattr(self, f"_force_{kind}", False)
+            return desired
+        return None
+
+    def _run_sync(self, board_idx):
+        """Send the latest desired LED and fan values that are not confirmed. Requests
+        made while this one waited in the queue collapse into it, so only the newest
+        values go out. On failure the value is marked unconfirmed for a later retry."""
+        with self.state_lock:
+            self._sync_queued = False; self._sync_running = True
+        try:
+            for kind, command in (("leds", self.CMD_SETALL), ("fan", self.CMD_FAN_SET)):
+                with self.state_lock:
+                    value = self._take_pending(kind)
+                if value is None: continue
+                ok = self._execute_command(command, value, board_idx)
+                with self.state_lock:
+                    setattr(self, f"confirmed_{kind}", value if ok else None)
+                if not ok: break  # board not answering; the rest waits for the retry
+        finally:
+            with self.state_lock: self._sync_running = False
 
 
     def _start_command_processor(self):
@@ -453,7 +494,8 @@ class BoardConnection:
             try:
                 command_type, args, board_idx = self.command_queue.get(timeout=0.2)
                 if command_type is None: break
-                self._execute_command(command_type, args, board_idx)
+                if command_type == self.CMD_SYNC: self._run_sync(board_idx)
+                else: self._execute_command(command_type, args, board_idx)
                 self.command_queue.task_done()
             except queue.Empty: continue
             except Exception as e:
@@ -466,15 +508,36 @@ class BoardConnection:
         """Adds a command to the processing queue."""
         self.command_queue.put((command_type, args, board_idx))
 
-    # --- Public methods to queue commands ---
+    # --- Public methods (GUI thread): set what the board should have ---
     def send_led_command(self, duty_values, board_idx):
-        self.queue_command(self.CMD_SETALL, tuple(duty_values), board_idx)
+        """Make these the board's desired LED values and send them (always sent once,
+        even if the board already confirmed the same values)."""
+        with self.state_lock:
+            self.desired_leds = tuple(int(v) for v in duty_values); self._force_leds = True
+        self.request_sync(board_idx)
 
     def set_fan_speed_command(self, percentage, board_idx):
-        self.queue_command(self.CMD_FAN_SET, int(percentage), board_idx)
+        with self.state_lock:
+            self.desired_fan = int(percentage); self._force_fan = True
+        self.request_sync(board_idx)
+
+    def request_sync(self, board_idx=None):
+        """Queue one SYNC unless one is already waiting (it will send the newest values)."""
+        with self.state_lock:
+            if self._sync_queued: return
+            self._sync_queued = True
+        self.queue_command(self.CMD_SYNC, None, board_idx)
+
+    def needs_sync(self):
+        """True if the board has values it has not confirmed and nothing is on its way."""
+        with self.state_lock:
+            if self._sync_queued or self._sync_running: return False
+            return any(getattr(self, f"desired_{k}") is not None and
+                       (getattr(self, f"_force_{k}") or getattr(self, f"desired_{k}") != getattr(self, f"confirmed_{k}"))
+                       for k in ("leds", "fan"))
 
     def turn_fan_on_command(self, board_idx):
-        with self.lock: speed_to_set = self.fan_speed if self.fan_speed > 0 else 50
+        with self.state_lock: speed_to_set = self.fan_speed if self.fan_speed > 0 else 50
         self.set_fan_speed_command(speed_to_set, board_idx)
 
     def turn_fan_off_command(self, board_idx):
@@ -523,6 +586,7 @@ class LEDControlGUI:
         self.channel_schedule_frames = {}
         self.scheduler_running = False
         self.adaptive_check_timer = None
+        self.reconcile_timer = None
         self.last_schedule_state = {}
         self.scheduler_check_interval = TIMINGS['scheduler_default']
         self.status_update_batch = []
@@ -549,6 +613,7 @@ class LEDControlGUI:
         self.create_gui()
         self.initialize_port_cache() # Cache ports after GUI exists
         self.process_gui_queue() # Start queue processing
+        self.reconcile_timer = self.root.after(TIMINGS['reconcile'], self.reconcile_boards)
         self.scan_boards() # Start initial scan
         self.set_status("Ready.")
 
@@ -738,7 +803,8 @@ class LEDControlGUI:
             # Cancel timers
             if self.adaptive_check_timer: self.root.after_cancel(self.adaptive_check_timer)
             if self.status_update_timer: self.root.after_cancel(self.status_update_timer)
-            self.adaptive_check_timer = None; self.status_update_timer = None
+            if self.reconcile_timer: self.root.after_cancel(self.reconcile_timer)
+            self.adaptive_check_timer = None; self.status_update_timer = None; self.reconcile_timer = None
             self.scheduler_running = False
             # print("Timers cancelled, scheduler stopped.") # Less verbose
 
@@ -1380,6 +1446,18 @@ class LEDControlGUI:
         """Check if check_time (HH:MM) is between start/end (HH:MM) (exclusive end)."""
         return time_in_window(check_time_str, start_time_str_hhmm, end_time_str_hhmm)
 
+    def reconcile_boards(self):
+        """Every TIMINGS['reconcile'] ms: resend to any board that has not confirmed
+        its desired values (a missed schedule change, a board that stopped answering).
+        Confirmed boards get nothing, so their flash is not rewritten."""
+        self.reconcile_timer = None
+        for board in list(self.boards):
+            if board.needs_sync():
+                log.info(f"[{board.label}] has not confirmed its settings; resending")
+                board.request_sync()
+        try: self.reconcile_timer = self.root.after(TIMINGS['reconcile'], self.reconcile_boards)
+        except tk.TclError: pass  # window closed
+
     def _handle_command_result(self, action):
         """Show a board command's outcome in its chamber panel and the status bar.
         No popup: with nobody at the screen, popups would pile up. Details are in the log."""
@@ -1400,9 +1478,9 @@ class LEDControlGUI:
         else:
             since = self.board_failing_since.setdefault(action.board, now_text)
             if action.message.startswith("Board Error"):
-                panel_text = f"Board error {now_text}: {action.message[len('Board Error: '):]}"[:45]
+                panel_text = f"Board error {now_text}, retrying: {action.message[len('Board Error: '):]}"[:50]
             else:
-                panel_text = f"No response since {since}"
+                panel_text = f"No response since {since}, retrying"
             color = self.cached_colors['error']
             self.set_status(f"{prefix} {action.command_type} failed - {action.message}", True)
         label = self.board_status_labels.get(idx)

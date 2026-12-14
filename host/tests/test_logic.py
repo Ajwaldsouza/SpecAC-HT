@@ -190,5 +190,98 @@ class SettingsDefaults(unittest.TestCase):
         self.assertFalse(b["schedule"]["RED"]["enabled"])
 
 
+class OfflineBoard(gui.BoardConnection):
+    """A BoardConnection with no thread and no serial port. Queued work runs only when
+    the test calls drain(); 'replies' decides whether each command succeeds."""
+    def __init__(self):
+        import queue
+        super().__init__("/dev/test", "SERIAL1", queue.Queue(), 7)
+        self.sent = []
+        self.replies = []  # True / False per command; default True
+        self.during_send = None  # optional callback run while a command is "on the wire"
+
+    def _start_command_processor(self):
+        pass  # the test runs the queue itself
+
+    def _send_receive_command(self, command_str):
+        self.sent.append(command_str)
+        if self.during_send:
+            callback, self.during_send = self.during_send, None
+            callback()
+        ok = self.replies.pop(0) if self.replies else True
+        return (True, "Success") if ok else (False, "Max retries exceeded: timeout")
+
+    def drain(self):
+        while not self.command_queue.empty():
+            command_type, args, idx = self.command_queue.get()
+            if command_type == self.CMD_SYNC: self._run_sync(idx)
+            else: self._execute_command(command_type, args, idx)
+
+
+class DesiredState(unittest.TestCase):
+    """Each board is sent what it should have until it confirms it, and no more."""
+    def setUp(self):
+        gui.setup_logging(log_file=os.devnull)
+        gui.log.removeHandler(gui._log_handlers[0])  # keep the console quiet
+        self.board = OfflineBoard()
+
+    def test_no_instruction_means_board_is_left_alone(self):
+        self.assertFalse(self.board.needs_sync())
+        self.board.request_sync()
+        self.board.drain()
+        self.assertEqual(self.board.sent, [])
+
+    def test_requests_waiting_in_the_queue_collapse_to_the_newest(self):
+        for v in (1, 2, 3):
+            self.board.send_led_command([v] * 6, 0)
+        self.assertEqual(self.board.command_queue.qsize(), 1)
+        self.board.drain()
+        self.assertEqual(self.board.sent, ["SETALL 3 3 3 3 3 3"])
+        self.assertEqual(self.board.confirmed_leds, (3,) * 6)
+        self.assertFalse(self.board.needs_sync())
+
+    def test_failed_send_is_retried_until_confirmed(self):
+        self.board.replies = [False]
+        self.board.send_led_command([5] * 6, 0)
+        self.board.drain()
+        self.assertIsNone(self.board.confirmed_leds)
+        self.assertTrue(self.board.needs_sync())
+        self.board.request_sync()  # what the reconcile timer does
+        self.board.drain()
+        self.assertEqual(self.board.sent, ["SETALL 5 5 5 5 5 5"] * 2)
+        self.assertFalse(self.board.needs_sync())
+
+    def test_confirmed_board_gets_nothing_on_reconcile(self):
+        self.board.send_led_command([5] * 6, 0)
+        self.board.drain()
+        self.board.request_sync()
+        self.board.drain()
+        self.assertEqual(len(self.board.sent), 1)
+
+    def test_explicit_send_of_same_values_still_goes_out(self):
+        self.board.send_led_command([5] * 6, 0); self.board.drain()
+        self.board.send_led_command([5] * 6, 0); self.board.drain()
+        self.assertEqual(len(self.board.sent), 2)
+
+    def test_request_made_while_sending_gets_its_own_send(self):
+        self.board.during_send = lambda: self.board.send_led_command([9] * 6, 0)
+        self.board.send_led_command([1] * 6, 0)
+        self.board.drain()
+        self.assertEqual(self.board.sent, ["SETALL 1 1 1 1 1 1", "SETALL 9 9 9 9 9 9"])
+        self.assertEqual(self.board.confirmed_leds, (9,) * 6)
+
+    def test_led_failure_leaves_fan_pending_for_the_retry(self):
+        self.board.send_led_command([5] * 6, 0)
+        self.board.set_fan_speed_command(40, 0)
+        self.board.replies = [False]
+        self.board.drain()
+        self.assertEqual(self.board.sent, ["SETALL 5 5 5 5 5 5"])  # fan not tried against a dead board
+        self.assertTrue(self.board.needs_sync())
+        self.board.request_sync(); self.board.drain()
+        self.assertEqual(self.board.sent[1:], ["SETALL 5 5 5 5 5 5", "FAN_SET 40"])
+        self.assertEqual((self.board.confirmed_fan, self.board.fan_speed), (40, 40))
+        self.assertFalse(self.board.needs_sync())
+
+
 if __name__ == "__main__":
     unittest.main()

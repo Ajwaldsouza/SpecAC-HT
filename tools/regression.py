@@ -204,6 +204,8 @@ sim.start()
 
 root = tk.Tk()
 root.withdraw()
+RECONCILE_SECONDS = 5  # the app retries every 30 s; shortened here so the checks run quickly
+appmod.TIMINGS['reconcile'] = RECONCILE_SECONDS * 1000
 app = appmod.LEDControlGUI(root)
 
 
@@ -389,6 +391,51 @@ def scenario():
     if len(errors_shown()) > errors_before:
         dialogs.remove(errors_shown()[-1])  # expected; check 8 counts only unexpected errors
     set_entry(uv_on, "0800")
+
+    # 13. A chamber that misses a schedule change is retried until it has it
+    set_clock("15:00")
+    sched_levels = [0, 0, 50, 0, 0, 0]
+    for chamber in (1, 3):
+        set_levels(chamber, sched_levels)
+        enable_schedule(chamber, "RED", "1600", "1700")
+        app.apply_board_settings(index_of(chamber))
+    ok = yield wait(lambda: sim_board(1).duties == [0] * 6 and sim_board(3).duties == [0] * 6
+                    and panel_text(1).startswith("OK") and panel_text(3).startswith("OK"), 15)
+    sim.mute(1)
+    app.toggle_scheduler()
+    yield pause(0.5)
+    set_clock("16:00")
+    ok = yield wait(lambda: sim_board(3).duties == duties(sched_levels), 12)
+    ok = ok and (yield wait(lambda: "retrying" in panel_text(1), 25))
+    check("13a a muted chamber misses the change and shows it is retrying; the others switch",
+          ok, f"panel 1: {panel_text(1)}; chamber 3 got {sim_board(3).duties}")
+    sim.mute(1, False)
+    ok = yield wait(lambda: sim_board(1).duties == duties(sched_levels) and panel_text(1).startswith("OK"),
+                    RECONCILE_SECONDS * 2 + 20)
+    check("13b after it answers again it gets the missed change by itself, with no button pressed",
+          ok, f"panel 1: {panel_text(1)}; got {sim_board(1).duties}")
+    sent_1, sent_3 = len(sim_board(1).commands), len(sim_board(3).commands)
+    yield pause(RECONCILE_SECONDS * 2 + 1)
+    check("13c once a chamber has confirmed its values nothing more is sent",
+          len(sim_board(1).commands) == sent_1 and len(sim_board(3).commands) == sent_3,
+          f"extra commands: chamber 1 {len(sim_board(1).commands) - sent_1}, chamber 3 {len(sim_board(3).commands) - sent_3}")
+    app.toggle_scheduler()
+
+    # While a board is slow, repeated Applies must not pile up: only the newest values go out
+    i3 = index_of(3)
+    log_before = len(log_text())
+    sim.mute(3)
+    for value in (11, 12, 13, 14, 15):
+        set_entry(app.led_entries[(i3, "UV")], value)
+        app.apply_board_settings(i3)
+    yield pause(1.0)
+    sim.mute(3, False)
+    final = [15, 0, 50, 0, 0, 0]
+    ok = yield wait(lambda: sim_board(3).duties == duties(final), 30)
+    yield pause(2.0)
+    sends = log_text()[log_before:].count("CMD chamber=3 ")
+    check("13d five Applies to a slow chamber end on the last value without sending all five",
+          ok and sends <= 2, f"commands sent {sends}; got {sim_board(3).duties}")
 
     # 7b. Close the app
     final = [list(b.duties) for b in sim.boards]
