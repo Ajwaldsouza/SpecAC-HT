@@ -312,6 +312,30 @@ def scenario():
     check("10f every command is in the audit log",
           f"chamber=1 serial={sim_board(1).serial}" in log_text() and "sent='SETALL 409 819 1228 1638 2047 2457' result=OK" in log_text())
 
+    # 11. A board that is unplugged and comes back under a new port name
+    old_port = sim_board(2).device
+    sim.unplug(2)
+    app.apply_board_settings(index_of(2))
+    ok = yield wait(lambda: panel_text(2).startswith("No response"), 25)
+    check("11a an unplugged chamber shows 'No response' in its panel", ok, panel_text(2))
+    sim.replug(2)
+    new_port = sim_board(2).device
+    levels_2b = [1, 2, 3, 4, 5, 6]
+    set_levels(2, levels_2b)
+    app.apply_board_settings(index_of(2))
+    ok = yield wait(lambda: sim_board(2).duties == duties(levels_2b) and panel_text(2).startswith("OK"), 25)
+    check("11b after a replug under a new port name, Apply reaches it without a Scan",
+          ok and new_port != old_port, f"{old_port} -> {new_port}; panel: {panel_text(2)}; got {sim_board(2).duties}")
+    check("11c the app now uses the new port and logged the change",
+          app.boards[index_of(2)].port == new_port and f"port changed to {new_port}" in log_text(),
+          f"app port {app.boards[index_of(2)].port}")
+    sim.reboot(2)  # unplug + replug straight away, while the app still has the old port open
+    set_levels(2, levels_2)
+    app.apply_board_settings(index_of(2))
+    ok = yield wait(lambda: sim_board(2).duties == duties(levels_2) and panel_text(2).startswith("OK"), 25)
+    check("11d a board that reboots while connected is reached within the same command", ok,
+          f"panel: {panel_text(2)}; got {sim_board(2).duties}")
+
     # 7b. Close the app
     final = [list(b.duties) for b in sim.boards]
     count = total_commands()

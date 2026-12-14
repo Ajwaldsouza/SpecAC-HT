@@ -218,10 +218,32 @@ class BoardConnection:
         """How this board is named in the log, e.g. 'Chamber 3 /dev/ttyACM2'."""
         return f"Chamber {self.chamber_number} {self.port}"
 
+    def _resolve_port(self):
+        """Find this board's current port from its serial number. After a replug or a
+        USB hub reset the OS may give it a new name (e.g. ttyACM3 -> ttyACM7).
+        Returns None if the board is not connected at all."""
+        try:
+            ports = list_board_ports()
+        except Exception as e:
+            log.warning(f"[{self.label}] Could not list ports ({e}); trying the last known port.")
+            return self.port
+        for device, serial_number in ports:
+            if serial_number == self.serial_number:
+                if device != self.port:
+                    log.info(f"[{self.label}] port changed to {device}")
+                    self.port = device
+                return device
+        return None
+
     def _connect(self):
         """Synchronous connect attempt (called within locked context)."""
         if self.is_connected: return True
-        # print(f"[{self.port}] Attempting connection...") # Less verbose
+        if self._resolve_port() is None:
+            self.last_error = "Board not connected (its serial number is not on any USB port)"
+            self.is_connected = False
+            self.serial_conn = None
+            log.warning(f"[{self.label}] {self.last_error}")
+            return False
         try:
             if self.serial_conn: # Close previous if exists
                 try: self.serial_conn.close()

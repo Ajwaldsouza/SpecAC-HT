@@ -89,5 +89,45 @@ class LogRotation(unittest.TestCase):
             gui.setup_logging(os.path.join(tempfile.mkdtemp(), "specac.log"))  # release the file
 
 
+class ResolvePort(unittest.TestCase):
+    def _board(self, port="/dev/old"):
+        import queue
+        board = gui.BoardConnection(port, "SERIAL1", queue.Queue(), 7)
+        self.addCleanup(board.cleanup)
+        return board
+
+    def _with_ports_file(self, boards):
+        import json
+        import tempfile
+        with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
+            json.dump({"boards": boards}, f)
+        self.addCleanup(os.remove, f.name)
+        return f.name
+
+    def _set_env(self, value):
+        old = os.environ.get(gui.SIM_PORTS_ENV)
+        os.environ[gui.SIM_PORTS_ENV] = value
+        self.addCleanup(lambda: os.environ.__setitem__(gui.SIM_PORTS_ENV, old) if old is not None
+                        else os.environ.pop(gui.SIM_PORTS_ENV, None))
+
+    def test_follows_serial_number_to_new_port(self):
+        self._set_env(self._with_ports_file([{"serial": "OTHER", "device": "/dev/old"},
+                                             {"serial": "SERIAL1", "device": "/dev/new"}]))
+        board = self._board()
+        self.assertEqual(board._resolve_port(), "/dev/new")
+        self.assertEqual(board.port, "/dev/new")
+
+    def test_missing_board_gives_none_and_keeps_last_port(self):
+        self._set_env(self._with_ports_file([{"serial": "OTHER", "device": "/dev/x"}]))
+        board = self._board()
+        self.assertIsNone(board._resolve_port())
+        self.assertEqual(board.port, "/dev/old")
+
+    def test_listing_failure_falls_back_to_last_port(self):
+        self._set_env("/nonexistent/ports.json")
+        board = self._board()
+        self.assertEqual(board._resolve_port(), "/dev/old")
+
+
 if __name__ == "__main__":
     unittest.main()

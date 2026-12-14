@@ -15,7 +15,7 @@ Run it:
 Control commands, typed into the simulator (or written to the --control FIFO):
     status            every board's port, LED duties and fan setting
     unplug N          disconnect board N (numbered 1.. in start-up order)
-    replug N          reconnect board N under a new port name
+    replug N          reconnect board N, always under a new port name
     reboot N          unplug and replug board N; it restores its saved state
     mute N            board N stops answering, as if hung
     unmute N          board N answers again
@@ -69,6 +69,7 @@ class FakeBoard:
         self.muted = False
         self.buffer = b""
         self.commands = []      # (time, command line, reply or None)
+        self.past_devices = set()  # every port name this board has had
 
     @property
     def connected(self):
@@ -136,7 +137,6 @@ class Simulator:
             b = self.board(n)
             if b.connected:
                 self._close(b)
-                self._spares.append(pty.openpty())  # take the freed name so replug gets a new one
                 self._write_ports_file()
                 self._log(b, "UNPLUGGED")
 
@@ -194,9 +194,17 @@ class Simulator:
 
     # --- internals ---
     def _plug(self, b):
-        master, slave = pty.openpty()
+        """Give the board a new pseudo-terminal. The OS may reuse a freed name, so
+        names this board had before are held as spares and another is taken:
+        a replugged board always comes back under a new port name."""
+        for _ in range(100):
+            master, slave = pty.openpty()
+            if os.ttyname(slave) not in b.past_devices:
+                break
+            self._spares.append((master, slave))
         tty.setraw(slave)  # no echo or line editing, like a USB serial port
         b.master, b.slave, b.device, b.buffer = master, slave, os.ttyname(slave), b""
+        b.past_devices.add(b.device)
         self._log(b, f"PLUGGED IN on {b.device}")
 
     def _close(self, b):
