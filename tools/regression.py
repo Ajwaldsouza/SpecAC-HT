@@ -336,6 +336,60 @@ def scenario():
     check("11d a board that reboots while connected is reached within the same command", ok,
           f"panel: {panel_text(2)}; got {sim_board(2).duties}")
 
+    # 12. What runs is what was applied, never unapplied edits on screen
+    yield pause(0.5)
+    i1 = index_of(1)
+    set_clock("12:00")
+    levels_1c = [0, 0, 30, 0, 0, 0]
+    set_levels(1, levels_1c)
+    app.apply_board_settings(i1)
+    yield wait(lambda: sim_board(1).duties == duties(levels_1c), 15)
+    enable_schedule(1, "RED", "0800", "2000")  # on at 12:00, so RED stays at 30
+    yield pause(1.0)
+    set_entry(app.channel_time_entries[(i1, "RED", "on")], "1300")  # edit the times while En is ticked
+    set_entry(app.channel_time_entries[(i1, "RED", "off")], "1400")
+    app.apply_board_settings(i1)
+    ok = yield wait(lambda: sim_board(1).duties == [0] * 6, 15)
+    check("12a after editing times with En ticked, Apply uses the new times", ok, f"got {sim_board(1).duties}")
+
+    red_entry = app.led_entries[(i1, "RED")]
+    set_entry(red_entry, 99)  # typed but not applied
+    app.toggle_scheduler()
+    yield pause(0.5)
+    set_clock("13:00")
+    ok = yield wait(lambda: sim_board(1).duties[2] != 0, 12)
+    check("12b at a schedule change the applied value goes out, not the unapplied one on screen",
+          ok and sim_board(1).duties == duties(levels_1c), f"got {sim_board(1).duties}")
+    app.toggle_scheduler()
+
+    infos = len([d for d in dialogs if d[0] == "showinfo"])
+    app.export_settings()
+    ok = yield wait(lambda: len([d for d in dialogs if d[0] == "showinfo"]) > infos, 10)
+    exp = json.load(open(EXPORT_FILE)).get("chamber_1", {}) if ok else {}
+    check("12c Export shows what is running, not unapplied edits",
+          exp.get("intensity", {}).get("RED") == 30
+          and exp.get("schedule", {}).get("RED") == {"on_time": "13:00", "off_time": "14:00", "enabled": True},
+          str(exp))
+
+    pending = appmod.UI_COLORS.get("pending")
+    shown_pending = pending is not None and str(red_entry.cget("foreground")) == pending
+    set_entry(red_entry, 30)  # back to the applied value
+    check("12d an unapplied edit shows in the pending colour until it matches the applied value",
+          shown_pending and str(red_entry.cget("foreground")) != pending,
+          f"pending colour {pending}, entry colour {red_entry.cget('foreground')}")
+
+    uv_on = app.channel_time_entries[(i1, "UV", "on")]
+    set_entry(uv_on, "08")  # incomplete time
+    sent_before, errors_before = len(sim_board(1).commands), len(errors_shown())
+    app.apply_board_settings(i1)
+    yield pause(1.0)
+    refused = len(errors_shown()) == errors_before + 1 and len(sim_board(1).commands) == sent_before
+    check("12e Apply refuses an incomplete time with a message and sends nothing", refused,
+          f"errors {len(errors_shown()) - errors_before}, commands sent {len(sim_board(1).commands) - sent_before}")
+    if len(errors_shown()) > errors_before:
+        dialogs.remove(errors_shown()[-1])  # expected; check 8 counts only unexpected errors
+    set_entry(uv_on, "0800")
+
     # 7b. Close the app
     final = [list(b.duties) for b in sim.boards]
     count = total_commands()

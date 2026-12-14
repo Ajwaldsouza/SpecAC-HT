@@ -129,5 +129,66 @@ class ResolvePort(unittest.TestCase):
         self.assertEqual(board._resolve_port(), "/dev/old")
 
 
+class ComputeDuties(unittest.TestCase):
+    """What gets sent to a chamber, from its applied settings alone."""
+    def settings(self, **intensity):
+        s = gui.default_chamber_settings()
+        s["intensity"].update(intensity)
+        return s
+
+    def schedule(self, s, channel, on, off, enabled=True):
+        s["schedule"][channel] = {"on_time": on, "off_time": off, "enabled": enabled}
+        return s
+
+    def test_percent_maps_to_duty_per_channel_in_order(self):
+        s = self.settings(UV=0, FAR_RED=100, RED=50, WHITE=1, GREEN=0, BLUE=10)
+        self.assertEqual(gui.compute_duties(s, "12:00", True), (0, 4095, 2047, 40, 0, 409))
+
+    def test_master_off_or_no_settings_sends_all_zero(self):
+        s = self.settings(RED=100)
+        self.assertEqual(gui.compute_duties(s, "12:00", False), (0,) * 6)
+        self.assertEqual(gui.compute_duties(None, "12:00", True), (0,) * 6)
+        self.assertEqual(gui.compute_duties({}, "12:00", True), (0,) * 6)
+
+    def test_enabled_daytime_schedule(self):
+        s = self.schedule(self.settings(RED=100), "RED", "08:00", "20:00")
+        self.assertEqual(gui.compute_duties(s, "07:59", True)[2], 0)
+        self.assertEqual(gui.compute_duties(s, "08:00", True)[2], 4095)
+        self.assertEqual(gui.compute_duties(s, "20:00", True)[2], 0)
+
+    def test_enabled_overnight_schedule(self):
+        s = self.schedule(self.settings(BLUE=100), "BLUE", "20:00", "08:00")
+        self.assertEqual(gui.compute_duties(s, "23:00", True)[5], 4095)
+        self.assertEqual(gui.compute_duties(s, "07:59", True)[5], 4095)
+        self.assertEqual(gui.compute_duties(s, "12:00", True)[5], 0)
+
+    def test_disabled_schedule_is_ignored(self):
+        s = self.schedule(self.settings(RED=100), "RED", "08:00", "09:00", enabled=False)
+        self.assertEqual(gui.compute_duties(s, "12:00", True)[2], 4095)
+
+    def test_schedule_only_affects_its_own_channel(self):
+        s = self.schedule(self.settings(RED=100, BLUE=100), "RED", "08:00", "09:00")
+        self.assertEqual(gui.compute_duties(s, "12:00", True), (0, 0, 0, 0, 0, 4095))
+
+    def test_enabled_schedule_with_invalid_times_leaves_channel_on(self):
+        s = self.schedule(self.settings(RED=100), "RED", "8am", "20:00")
+        self.assertEqual(gui.compute_duties(s, "03:00", True)[2], 4095)
+
+
+class SettingsDefaults(unittest.TestCase):
+    def test_defaults_are_off_and_unscheduled(self):
+        s = gui.default_chamber_settings()
+        self.assertEqual(set(s["intensity"]), set(gui.LED_CHANNEL_NAMES))
+        self.assertTrue(all(v == 0 for v in s["intensity"].values()))
+        self.assertTrue(all(not v["enabled"] for v in s["schedule"].values()))
+
+    def test_defaults_are_independent_copies(self):
+        a, b = gui.default_chamber_settings(), gui.default_chamber_settings()
+        a["intensity"]["RED"] = 50
+        a["schedule"]["RED"]["enabled"] = True
+        self.assertEqual(b["intensity"]["RED"], 0)
+        self.assertFalse(b["schedule"]["RED"]["enabled"])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -32,7 +32,8 @@ UI_COLORS = {
     'error': '#FF0000', 'success': '#008000', 'warning': '#FFA500',
     'info': '#0000FF', 'normal': '#000000', 'header_bg': '#E0E0E0',
     'active_bg': '#D0FFD0', 'inactive_bg': '#FFD0D0', 'button_bg': '#F0F0F0',
-    'entry_bg': '#FFFFFF', 'disabled_bg': '#E0E0E0', 'schedule_frame_bg': '#F5F5F5'
+    'entry_bg': '#FFFFFF', 'disabled_bg': '#E0E0E0', 'schedule_frame_bg': '#F5F5F5',
+    'pending': '#1F5FBF'  # text of an edit that has not been applied yet
 }
 WIDGET_SIZES = {
     'entry_width': 5, 'time_entry_width': 6, 'button_width': 15, # Adjusted time entry width for HHMM
@@ -146,6 +147,62 @@ def list_board_ports():
     return [(p.device, p.serial_number) for p in list_ports.comports()
             if p.vid == XIAO_VID and p.pid == XIAO_PID and p.serial_number]
 # --- End Board Discovery ---
+
+
+# --- Chamber Settings Model ---
+# What each chamber should be running, keyed by chamber number:
+#   {"intensity": {channel: percent 0-100},
+#    "schedule":  {channel: {"on_time": "HH:MM", "off_time": "HH:MM", "enabled": bool}}}
+# The screen is only an editor for it: Apply (or ticking En) copies the screen into it,
+# and everything sent to the boards, plus Export, is computed from it.
+DEFAULT_ON_TIME = "08:00"
+DEFAULT_OFF_TIME = "00:00"
+
+def default_chamber_settings():
+    return {"intensity": {c: 0 for c in LED_CHANNEL_NAMES},
+            "schedule": {c: {"on_time": DEFAULT_ON_TIME, "off_time": DEFAULT_OFF_TIME, "enabled": False}
+                         for c in LED_CHANNEL_NAMES}}
+
+def valid_hhmm(value):
+    """True for a valid "HH:MM" time string."""
+    if not isinstance(value, str): return False
+    parts = value.split(':')
+    if len(parts) != 2: return False
+    try: h, m = int(parts[0]), int(parts[1]); return 0 <= h <= 23 and 0 <= m <= 59
+    except ValueError: return False
+
+def time_in_window(check_hhmm, start_hhmm, end_hhmm):
+    """True if check is in [start, end) ("HH:MM"). Windows may wrap past midnight;
+    equal start and end mean all day. Invalid input counts as outside."""
+    try:
+        ch, cm = map(int, check_hhmm.split(':')); check_m = ch * 60 + cm
+        sh, sm = map(int, start_hhmm.split(':')); start_m = sh * 60 + sm
+        eh, em = map(int, end_hhmm.split(':')); end_m = eh * 60 + em
+    except (ValueError, AttributeError):
+        return False
+    if start_m == end_m: return True
+    if start_m < end_m: return start_m <= check_m < end_m
+    return check_m >= start_m or check_m < end_m
+
+def compute_duties(chamber_settings, now_hhmm, master_on):
+    """PCA9685 duty values (0-4095) for one chamber at the given time.
+    All zero when the master switch is off or there are no settings. A channel with
+    an enabled schedule is 0 outside its window; an enabled schedule with invalid
+    times is ignored (the channel stays on)."""
+    duties = [0] * NUM_LED_CHANNELS
+    if not master_on or not chamber_settings:
+        return tuple(duties)
+    for channel, position in LED_CHANNELS.items():
+        schedule = chamber_settings.get("schedule", {}).get(channel, {})
+        if schedule.get("enabled"):
+            start, end = schedule.get("on_time"), schedule.get("off_time")
+            if valid_hhmm(start) and valid_hhmm(end) and not time_in_window(now_hhmm, start, end):
+                continue
+        try: percent = int(chamber_settings.get("intensity", {}).get(channel, 0))
+        except (ValueError, TypeError): percent = 0
+        duties[position] = DUTY_CYCLE_LOOKUP.get(percent, 0)
+    return tuple(duties)
+# --- End Chamber Settings Model ---
 
 
 # --- GUI Action Classes (No changes needed) ---
@@ -460,7 +517,7 @@ class LEDControlGUI:
         self.fans_on = False
         self.fan_speed_var = tk.StringVar(value="50")
         self.fan_button_var = tk.StringVar(value="Turn Fans ON") # **FIXED: Initialize fan_button_var**
-        self.channel_schedules = {}
+        self.chamber_settings = {}  # chamber number -> applied settings (see Chamber Settings Model)
         self.channel_time_entries = {}
         self.channel_schedule_vars = {}
         self.channel_schedule_frames = {}
@@ -772,7 +829,7 @@ class LEDControlGUI:
         self.board_status_labels.clear(); self.board_failing_since.clear()
         self.channel_schedule_vars.clear(); self.channel_schedule_frames.clear()
         self.chamber_to_board_idx.clear(); self.serial_to_board_idx.clear()
-        self.channel_schedules.clear(); self.last_schedule_state.clear()
+        self.chamber_settings.clear(); self.last_schedule_state.clear()
 
         if not self.boards:
             self.update_page_display(); return
@@ -797,10 +854,8 @@ class LEDControlGUI:
         pad = self.board_layout['padding']
         cols_per_page = self.board_layout['cols_per_page']
         boards_per_page = self.boards_per_page
-        default_on_time_hhmm = "0800" # Default HHMM
-        default_off_time_hhmm = "0000" # Default HHMM
-        default_on_time_internal = "08:00" # Default HH:MM
-        default_off_time_internal = "00:00" # Default HH:MM
+        default_on_time_hhmm = DEFAULT_ON_TIME.replace(":", "") # Shown as HHMM
+        default_off_time_hhmm = DEFAULT_OFF_TIME.replace(":", "")
 
         # --- Create Frames ---
         for i, board in enumerate(self.boards):
@@ -808,6 +863,7 @@ class LEDControlGUI:
             serial_num = board.serial_number
             if chamber_num is not None: self.chamber_to_board_idx[chamber_num] = i
             if serial_num is not None: self.serial_to_board_idx[serial_num] = i
+            self.chamber_settings[chamber_num] = default_chamber_settings()
 
             page_id = i // boards_per_page
             if page_id not in self.page_frames: continue
@@ -822,14 +878,8 @@ class LEDControlGUI:
             self.board_frames.append(board_frame)
             board_frame.columnconfigure(0, weight=1)
 
-            self.channel_schedules[i] = {} # Initialize schedules
-
             # --- Create LED Controls ---
             for led_row, channel_name in enumerate(LED_CHANNEL_NAMES):
-                # Initialize internal schedule data
-                self.channel_schedules[i][channel_name] = {"on_time": default_on_time_internal, "off_time": default_off_time_internal, "enabled": False, "active": True}
-                sched_info = self.channel_schedules[i][channel_name]
-
                 channel_frame = ttk.Frame(board_frame, padding=(5, 1))
                 channel_frame.grid(row=led_row, column=0, sticky="ew", pady=0)
                 channel_frame.columnconfigure(4, weight=1) # Spacer
@@ -842,6 +892,7 @@ class LEDControlGUI:
                 entry = ttk.Entry(channel_frame, width=entry_width, textvariable=value_var, validate='key', validatecommand=validate_percent_cmd, font=font_normal)
                 entry.grid(column=2, row=0, sticky=tk.W, padx=2)
                 self.led_entries[(i, channel_name)] = entry
+                value_var.trace_add("write", lambda *_, b=i, c=channel_name, v=value_var: self.refresh_edit_colours(b, c))  # v= keeps the variable alive
                 ttk.Label(channel_frame, text="%", font=font_small).grid(column=3, row=0, sticky=tk.W, padx=(0, 10))
 
                 # Schedule Section Widgets
@@ -854,19 +905,20 @@ class LEDControlGUI:
                 on_time_entry = ttk.Entry(schedule_frame, width=time_entry_width, textvariable=on_time_var, font=font_sched_entry, validate='key', validatecommand=validate_time_cmd)
                 on_time_entry.grid(column=1, row=0, padx=(0, 5), pady=0)
                 self.channel_time_entries[(i, channel_name, "on")] = on_time_entry
-                on_time_var.trace_add("write", lambda n, idx, m, b=i, c=channel_name, v=on_time_var, e=on_time_entry: self.validate_time_entry_visual_hhmm(b, c, "on", v.get(), e))
+                on_time_var.trace_add("write", lambda *_, b=i, c=channel_name, v=on_time_var: self.refresh_edit_colours(b, c))
 
                 ttk.Label(schedule_frame, text="Off:", font=font_sched_label).grid(column=0, row=1, padx=(5, 2), pady=1, sticky=tk.W)
                 off_time_var = tk.StringVar(value=default_off_time_hhmm)
                 off_time_entry = ttk.Entry(schedule_frame, width=time_entry_width, textvariable=off_time_var, font=font_sched_entry, validate='key', validatecommand=validate_time_cmd)
                 off_time_entry.grid(column=1, row=1, padx=(0, 5), pady=0)
                 self.channel_time_entries[(i, channel_name, "off")] = off_time_entry
-                off_time_var.trace_add("write", lambda n, idx, m, b=i, c=channel_name, v=off_time_var, e=off_time_entry: self.validate_time_entry_visual_hhmm(b, c, "off", v.get(), e))
+                off_time_var.trace_add("write", lambda *_, b=i, c=channel_name, v=off_time_var: self.refresh_edit_colours(b, c))
 
                 schedule_var = tk.BooleanVar(value=False) # Default disabled
                 schedule_check = ttk.Checkbutton(schedule_frame, text="En", variable=schedule_var, command=lambda b=i, c=channel_name: self.update_channel_schedule(b, c))
                 schedule_check.grid(column=2, row=0, rowspan=2, padx=(0, 5), pady=0, sticky=tk.W)
                 self.channel_schedule_vars[(i, channel_name)] = schedule_var
+                schedule_var.trace_add("write", lambda *_, b=i, c=channel_name, v=schedule_var: self.refresh_edit_colours(b, c))
 
             # Apply Button
             apply_button = ttk.Button(board_frame, text="Apply", command=lambda b=i: self.apply_board_settings(b))
@@ -889,7 +941,7 @@ class LEDControlGUI:
         self.master_button_var.set("All Lights OFF" if self.master_on else "All Lights ON")
         status_msg = self.cmd_messages['lights_on'] if self.master_on else self.cmd_messages['lights_off']
         self.set_status(status_msg + "...")
-        self.apply_all_settings()
+        self.apply_settings_to_multiple_boards(range(len(self.boards)))
 
     def toggle_scheduler(self):
         """Enable or disable the scheduler globally."""
@@ -927,12 +979,10 @@ class LEDControlGUI:
         current_time_hhmm = current_dt.strftime("%H:%M")
         min_diff = float('inf')
         boards_to_update = set()
-        num_boards = len(self.boards)
-        # Iterate directly over indices present in the schedule dict
-        for board_idx in list(self.channel_schedules.keys()):
-            if board_idx >= num_boards: continue # Check index validity
-            channels = self.channel_schedules.get(board_idx, {})
-            for cn, sched_info in channels.items():
+        for board_idx, board in enumerate(self.boards):
+            settings = self.chamber_settings.get(board.chamber_number)
+            if not settings: continue
+            for cn, sched_info in settings["schedule"].items():
                 if not sched_info.get("enabled"): continue
                 on_t = sched_info.get("on_time", ""); off_t = sched_info.get("off_time", "")
                 if not self.validate_internal_time_format(on_t) or not self.validate_internal_time_format(off_t): continue
@@ -990,7 +1040,7 @@ class LEDControlGUI:
         self.board_status_labels.clear(); self.board_failing_since.clear()
         self.channel_schedule_vars.clear(); self.channel_schedule_frames.clear()
         self.chamber_to_board_idx.clear(); self.serial_to_board_idx.clear()
-        self.channel_schedules.clear(); self.last_schedule_state.clear()
+        self.chamber_settings.clear(); self.last_schedule_state.clear()
         self.update_page_display()
 
     def _start_scan_worker(self):
@@ -1046,45 +1096,98 @@ class LEDControlGUI:
 
     def validate_internal_time_format(self, time_str_hhmm):
         """Validate internal HH:MM time format."""
-        if not isinstance(time_str_hhmm, str): return False
-        parts = time_str_hhmm.split(':')
-        if len(parts) != 2: return False
-        try: h, m = int(parts[0]), int(parts[1]); return 0 <= h <= 23 and 0 <= m <= 59
-        except ValueError: return False
+        return valid_hhmm(time_str_hhmm)
 
     def apply_all_settings(self):
-        """Apply current UI settings to all connected boards."""
+        """Apply All button: commit every chamber's screen values, then send them.
+        A chamber with an invalid entry keeps its previous settings and is reported."""
         if not self.boards: messagebox.showwarning("No Boards", "No boards available."); return
+        problems = [p for p in (self.commit_screen_to_settings(i) for i in range(len(self.boards))) if p]
         self.apply_settings_to_multiple_boards(range(len(self.boards)))
+        if problems:
+            messagebox.showerror("Some chambers not updated",
+                                 "\n".join(problems) + "\n\nTimes must be four digits (HHMM). These chambers keep their previous settings.")
 
     def apply_settings_to_multiple_boards(self, board_indices):
-        """Queue outputs in UI event order. Each board performs serial I/O on its own thread."""
+        """Send each board what its applied settings call for right now (schedules and
+        the master switch included). Never reads the screen. Serial I/O runs on each
+        board's own thread."""
         current_time = datetime.now().strftime("%H:%M")
         for idx in board_indices:
             if not 0 <= idx < len(self.boards):
                 continue
-            duties = list(ZERO_DUTY_CYCLES)
-            if self.master_on:
-                schedules = self.channel_schedules.get(idx, {})
-                for channel, position in LED_CHANNELS.items():
-                    schedule = schedules.get(channel, {})
-                    if schedule.get("enabled"):
-                        start = schedule.get("on_time")
-                        end = schedule.get("off_time")
-                        if self.validate_internal_time_format(start) and self.validate_internal_time_format(end):
-                            if not self.is_time_between(current_time, start, end):
-                                continue
-                    entry = self.led_entries.get((idx, channel))
-                    if entry and entry.winfo_exists():
-                        duties[position] = self.duty_cycle_from_percentage(entry.get())
-            self.boards[idx].send_led_command(duties, idx)
+            board = self.boards[idx]
+            duties = compute_duties(self.chamber_settings.get(board.chamber_number), current_time, self.master_on)
+            board.send_led_command(duties, idx)
 
     def apply_board_settings(self, board_idx):
-        """Apply settings for a specific board (called by button)."""
+        """Apply button: commit this chamber's screen values, then send them."""
         if board_idx >= len(self.boards): messagebox.showerror("Error", f"Invalid board index: {board_idx}"); return
+        problem = self.commit_screen_to_settings(board_idx)
+        if problem:
+            messagebox.showerror("Cannot apply", problem + "\n\nTimes must be four digits (HHMM). Nothing was sent.")
+            return
         chamber = self.boards[board_idx].chamber_number or (board_idx + 1)
         self.set_status(f"Applying settings to Chamber {chamber}...")
         self.apply_settings_to_multiple_boards([board_idx])
+
+    def commit_screen_to_settings(self, board_idx):
+        """Copy one chamber's intensities, schedule times and En boxes from the screen
+        into its applied settings. Returns an error text, or None on success.
+        On error nothing is changed."""
+        chamber = self.boards[board_idx].chamber_number
+        intensity, schedule, problems = {}, {}, []
+        for channel in LED_CHANNEL_NAMES:
+            entry = self.led_entries.get((board_idx, channel))
+            on_entry = self.channel_time_entries.get((board_idx, channel, "on"))
+            off_entry = self.channel_time_entries.get((board_idx, channel, "off"))
+            enabled_var = self.channel_schedule_vars.get((board_idx, channel))
+            if not (entry and on_entry and off_entry and enabled_var):
+                return f"Chamber {chamber}: its controls are not on screen"
+            text = entry.get().strip()
+            try: percent = int(text or 0)
+            except ValueError: percent = -1
+            if not 0 <= percent <= 100:
+                problems.append(f"{channel} intensity '{text}'")
+            on_text, off_text = on_entry.get().strip(), off_entry.get().strip()
+            if not (TIME_PATTERN.match(on_text) and TIME_PATTERN.match(off_text)):
+                problems.append(f"{channel} times '{on_text}'-'{off_text}'")
+                continue
+            intensity[channel] = percent
+            schedule[channel] = {"on_time": f"{on_text[:2]}:{on_text[2:]}", "off_time": f"{off_text[:2]}:{off_text[2:]}",
+                                 "enabled": bool(enabled_var.get())}
+        if problems:
+            return f"Chamber {chamber}: invalid " + ", ".join(problems)
+        self.chamber_settings[chamber] = {"intensity": intensity, "schedule": schedule}
+        for channel in LED_CHANNEL_NAMES:
+            self.refresh_edit_colours(board_idx, channel)
+        return None
+
+    def refresh_edit_colours(self, board_idx, channel):
+        """Colour one channel's entries: red for an invalid time, the pending colour
+        for an edit that differs from the applied settings, normal otherwise."""
+        if not 0 <= board_idx < len(self.boards): return
+        settings = self.chamber_settings.get(self.boards[board_idx].chamber_number)
+        if not settings: return
+        normal, pending, error = self.cached_colors['normal'], self.cached_colors['pending'], self.cached_colors['error']
+        try:
+            entry = self.led_entries.get((board_idx, channel))
+            if entry and entry.winfo_exists():
+                text = entry.get().strip()
+                try: changed = int(text or 0) != settings["intensity"][channel]
+                except ValueError: changed = True
+                entry.config(foreground=pending if changed else normal)
+            on_entry = self.channel_time_entries.get((board_idx, channel, "on"))
+            off_entry = self.channel_time_entries.get((board_idx, channel, "off"))
+            enabled_var = self.channel_schedule_vars.get((board_idx, channel))
+            if on_entry and off_entry and enabled_var and on_entry.winfo_exists() and off_entry.winfo_exists():
+                applied = settings["schedule"][channel]
+                on_text, off_text = on_entry.get().strip(), off_entry.get().strip()
+                changed = (on_text, off_text, bool(enabled_var.get())) != (
+                    applied["on_time"].replace(":", ""), applied["off_time"].replace(":", ""), bool(applied["enabled"]))
+                for widget, text in ((on_entry, on_text), (off_entry, off_text)):
+                    widget.config(foreground=error if not TIME_PATTERN.match(text) else (pending if changed else normal))
+        except tk.TclError: pass  # widget destroyed
 
     def toggle_all_fans(self):
         """Toggle all fans on or off."""
@@ -1123,24 +1226,14 @@ class LEDControlGUI:
         try:
             for idx, board in enumerate(self.boards):
                 key = f"chamber_{board.chamber_number}" if board.chamber_number else f"board_{idx}"
-                b_data = {"intensity": {}, "schedule": {}, "fan": {"enabled": board.fan_enabled, "speed": board.fan_speed}}
-                s_data = {}
-                b_sched = self.channel_schedules.get(idx, {})
-                for cn in LED_CHANNEL_NAMES:
-                    intensity = 0; on_t = "08:00"; off_t = "00:00"; enabled = False
-                    entry = self.led_entries.get((idx, cn))
-                    if entry:
-                        try:
-                            if entry.winfo_exists(): intensity = int(entry.get())
-                        except (ValueError, tk.TclError): pass
-                    b_data["intensity"][cn] = max(0, min(100, intensity))
-                    s_info = b_sched.get(cn, {})
-                    on_t = s_info.get("on_time", on_t); off_t = s_info.get("off_time", off_t)
-                    enabled = s_info.get("enabled", enabled)
-                    # Read directly from internal state for export consistency
-                    s_data[cn] = {"on_time": on_t, "off_time": off_t, "enabled": bool(enabled)}
-                b_data["schedule"] = s_data
-                settings[key] = b_data
+                # Export what is applied (running), not unapplied edits on screen
+                applied = self.chamber_settings.get(board.chamber_number) or default_chamber_settings()
+                settings[key] = {
+                    "intensity": {cn: applied["intensity"][cn] for cn in LED_CHANNEL_NAMES},
+                    "schedule": {cn: {"on_time": applied["schedule"][cn]["on_time"],
+                                      "off_time": applied["schedule"][cn]["off_time"],
+                                      "enabled": bool(applied["schedule"][cn]["enabled"])} for cn in LED_CHANNEL_NAMES},
+                    "fan": {"enabled": board.fan_enabled, "speed": board.fan_speed}}
         except Exception as e:
             err = f"Error collecting settings: {e}"; log.error(f"Export Error: {err}")
             self.gui_queue.put(FileOperationComplete('export', False, err)); return
@@ -1197,13 +1290,11 @@ class LEDControlGUI:
                                 except (ValueError, tk.TclError): pass
                 # Schedule
                 if "schedule" in cfg and isinstance(cfg["schedule"], dict):
-                     if idx not in self.channel_schedules: self.channel_schedules[idx] = {}
                      for cn, chan_sched in cfg["schedule"].items():
                           if cn in LED_CHANNELS and isinstance(chan_sched, dict):
                                on_t = chan_sched.get("on_time", "08:00"); off_t = chan_sched.get("off_time", "00:00"); en = bool(chan_sched.get("enabled", False))
                                if not self.validate_internal_time_format(on_t): on_t = "08:00"
                                if not self.validate_internal_time_format(off_t): off_t = "00:00"
-                               self.channel_schedules.setdefault(idx, {}).setdefault(cn, {}).update({"on_time": on_t, "off_time": off_t, "enabled": en})
                                on_t_ui = on_t.replace(":", ""); off_t_ui = off_t.replace(":", "")
                                on_e=self.channel_time_entries.get((idx,cn,"on")); off_e=self.channel_time_entries.get((idx,cn,"off")); en_v=self.channel_schedule_vars.get((idx,cn))
                                try:
@@ -1233,31 +1324,6 @@ class LEDControlGUI:
              data = {'applied_count': applied, 'fan_settings_found': fan_found}
              self.gui_queue.put(FileOperationComplete('import', True, msg, data))
 
-    def validate_time_hhmm_format(self, P):
-        """Validation command for HHMM time entries."""
-        if P == "": return True
-        if len(P) <= 4 and bool(TIME_PATTERN.match(P.ljust(4, '0'))):
-             if len(P) == 4: return bool(TIME_PATTERN.match(P))
-             return True # Allow partial
-        self.root.bell(); return False
-
-    def validate_internal_time_format(self, time_str_hhmm):
-        """Validate internal HH:MM time format."""
-        if not isinstance(time_str_hhmm, str): return False
-        parts = time_str_hhmm.split(':')
-        if len(parts) != 2: return False
-        try: h, m = int(parts[0]), int(parts[1]); return 0 <= h <= 23 and 0 <= m <= 59
-        except ValueError: return False
-
-    def validate_time_entry_visual_hhmm(self, board_idx, channel_name, entry_type, new_value_hhmm, entry_widget):
-        """Visual validation for HHMM time entries."""
-        try:
-            if entry_widget.winfo_exists():
-                is_valid = self.validate_time_hhmm_format(new_value_hhmm)
-                color = self.cached_colors['normal'] if is_valid else self.cached_colors['error']
-                entry_widget.config(foreground=color)
-        except tk.TclError: pass # Widget destroyed
-
     def set_status(self, message, is_error=False):
         """Update status bar using batched updates."""
         self.status_update_batch.append({'message': message, 'is_error': is_error})
@@ -1280,10 +1346,11 @@ class LEDControlGUI:
         self.status_update_batch = []
 
     def update_channel_schedule(self, board_idx, channel_name):
-        """Update schedule state when checkbox is toggled."""
+        """En checkbox: commit this channel's schedule (times and En) and send the
+        chamber's applied settings. Other unapplied edits stay unapplied."""
         if board_idx >= len(self.boards): return
-        self.channel_schedules.setdefault(board_idx, {}).setdefault(channel_name, {"on_time": "08:00", "off_time": "00:00", "enabled": False, "active": True})
-        sched_info = self.channel_schedules[board_idx][channel_name]
+        settings = self.chamber_settings.setdefault(self.boards[board_idx].chamber_number, default_chamber_settings())
+        sched_info = settings["schedule"][channel_name]
         sched_var = self.channel_schedule_vars.get((board_idx, channel_name))
         on_entry = self.channel_time_entries.get((board_idx, channel_name, "on"))
         off_entry = self.channel_time_entries.get((board_idx, channel_name, "off"))
@@ -1293,34 +1360,25 @@ class LEDControlGUI:
             is_enabled = sched_var.get()
             on_t_ui = on_entry.get() if on_entry and on_entry.winfo_exists() else sched_info["on_time"].replace(":", "")
             off_t_ui = off_entry.get() if off_entry and off_entry.winfo_exists() else sched_info["off_time"].replace(":", "")
-            on_valid = self.validate_time_hhmm_format(on_t_ui); off_valid = self.validate_time_hhmm_format(off_t_ui)
+            times_valid = bool(TIME_PATTERN.match(on_t_ui) and TIME_PATTERN.match(off_t_ui))
 
-            if is_enabled and (not on_valid or not off_valid):
+            if is_enabled and not times_valid:
                 messagebox.showerror("Invalid Time", f"Cannot enable schedule for {channel_name} with invalid time (HHMM).")
                 sched_var.set(False); is_enabled = False
-                on_t_hhmm = "08:00"; off_t_hhmm = "00:00" # Reset internal on error
-            elif on_valid and off_valid:
-                on_t_hhmm = f"{on_t_ui[:2]}:{on_t_ui[2:]}"; off_t_hhmm = f"{off_t_ui[:2]}:{off_t_ui[2:]}"
-            else: on_t_hhmm = "08:00"; off_t_hhmm = "00:00" # Reset if disabled or invalid
-
-            sched_info["on_time"] = on_t_hhmm; sched_info["off_time"] = off_t_hhmm; sched_info["enabled"] = is_enabled
+            if times_valid:
+                sched_info["on_time"] = f"{on_t_ui[:2]}:{on_t_ui[2:]}"; sched_info["off_time"] = f"{off_t_ui[:2]}:{off_t_ui[2:]}"
+            sched_info["enabled"] = is_enabled  # invalid times: keep the previously applied ones
+            self.refresh_edit_colours(board_idx, channel_name)
             chamber = self.boards[board_idx].chamber_number or (board_idx + 1)
             action = "enabled" if is_enabled else "disabled"
             self.set_status(f"Schedule {action} for {chamber}-{channel_name}")
-            self.root.after(10, lambda idx=board_idx: self.apply_board_settings(idx))
+            self.apply_settings_to_multiple_boards([board_idx])
         except tk.TclError: log.warning(f"Warn: Widget error updating schedule {board_idx}-{channel_name}")
         except Exception as e: log.error(f"Error updating schedule {board_idx}-{channel_name}: {e}")
 
     def is_time_between(self, check_time_str, start_time_str_hhmm, end_time_str_hhmm):
         """Check if check_time (HH:MM) is between start/end (HH:MM) (exclusive end)."""
-        try:
-            ch, cm = map(int, check_time_str.split(':')); check_m = ch * 60 + cm
-            sh, sm = map(int, start_time_str_hhmm.split(':')); start_m = sh * 60 + sm
-            eh, em = map(int, end_time_str_hhmm.split(':')); end_m = eh * 60 + em
-            if start_m == end_m: return True # Assume 24h if same
-            if start_m < end_m: return start_m <= check_m < end_m # Normal interval
-            else: return check_m >= start_m or check_m < end_m # Wraparound interval
-        except: return False # Invalid format -> False
+        return time_in_window(check_time_str, start_time_str_hhmm, end_time_str_hhmm)
 
     def _handle_command_result(self, action):
         """Show a board command's outcome in its chamber panel and the status bar.
@@ -1390,15 +1448,11 @@ class LEDControlGUI:
                         self.set_status(f"{op} error: {action.message}", True)
                 elif isinstance(action, SchedulerUpdate):
                     idx, cn, active = action.board_idx, action.channel_name, action.active
-                    if idx in self.channel_schedules and cn in self.channel_schedules[idx]:
-                        self.channel_schedules[idx][cn]['active'] = active
-                        frame = self.channel_schedule_frames.get((idx, cn))
-                        if frame:
-                             try:
-                                  if frame.winfo_exists():
-                                       target_style = 'ActiveSchedule.TFrame' if active else 'InactiveSchedule.TFrame'
-                                       frame.config(style=target_style)
-                             except tk.TclError: pass
+                    frame = self.channel_schedule_frames.get((idx, cn))  # shade the schedule box: green on, red off
+                    try:
+                        if frame and frame.winfo_exists():
+                            frame.config(style='ActiveSchedule.TFrame' if active else 'InactiveSchedule.TFrame')
+                    except tk.TclError: pass
                 # --- End Handle Actions ---
                 self.gui_queue.task_done()
         except queue.Empty: pass
