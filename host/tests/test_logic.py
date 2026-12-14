@@ -72,5 +72,22 @@ class ListBoardPorts(unittest.TestCase):
             os.remove(f.name)
 
 
+class LogRotation(unittest.TestCase):
+    def test_log_file_rotates_when_full(self):
+        import tempfile
+        log_file = os.path.join(tempfile.mkdtemp(), "logs", "specac.log")
+        gui.setup_logging(log_file, max_bytes=2000, backup_count=2)
+        gui.log.removeHandler(gui._log_handlers[0])  # keep the test's 200 lines off the console
+        try:
+            for i in range(200):
+                gui.log.info(f"line {i} " + "x" * 50)
+            self.assertTrue(os.path.exists(log_file))
+            self.assertTrue(os.path.exists(log_file + ".1"))
+            self.assertFalse(os.path.exists(log_file + ".3"))  # only backup_count old files are kept
+            self.assertLessEqual(os.path.getsize(log_file), 2000)
+        finally:
+            gui.setup_logging(os.path.join(tempfile.mkdtemp(), "specac.log"))  # release the file
+
+
 if __name__ == "__main__":
     unittest.main()

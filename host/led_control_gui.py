@@ -8,6 +8,8 @@ import json
 import queue
 import os
 import re
+import logging
+import logging.handlers
 from serial.tools import list_ports # type: ignore
 from datetime import datetime # No need for timedelta here
 # Removed ThreadPoolExecutor from BoardConnection, using direct threads for simplicity now
@@ -72,7 +74,45 @@ except NameError: # Handle case where __file__ is not defined (e.g., interactive
     PROJECT_ROOT = os.path.dirname(SCRIPT_DIR) # May need adjustment depending on structure
 SERIAL_MAPPING_FILE = os.path.join(PROJECT_ROOT, "microcontroller", "microcontroller_serial.txt")
 DEFAULT_DOCUMENTS_PATH = os.path.join(os.path.expanduser("~"), "Documents")
+# Logs (and later saved settings) live here. SPECAC_DATA_DIR overrides it, e.g. for tests.
+DATA_DIR = os.environ.get("SPECAC_DATA_DIR") or os.path.join(DEFAULT_DOCUMENTS_PATH, "SpecAC-HT")
+LOG_DIR = os.path.join(DATA_DIR, "logs")
+LOG_FILE = os.path.join(LOG_DIR, "specac.log")
 # --- End File Paths ---
+
+
+# --- Logging ---
+log = logging.getLogger("specac")
+_log_handlers = []
+
+def setup_logging(log_file=None, max_bytes=5 * 1024 * 1024, backup_count=5):
+    """Log to a rotating file (5 files of 5 MB by default) and to the console.
+    Safe to call again: it replaces the handlers it added before."""
+    log_file = log_file or LOG_FILE
+    for handler in _log_handlers:
+        log.removeHandler(handler)
+        handler.close()
+    _log_handlers.clear()
+    log.setLevel(logging.INFO)
+    log.propagate = False
+    formatter = logging.Formatter("%(asctime)s %(levelname)-7s %(message)s")
+    console = logging.StreamHandler()
+    console.setFormatter(formatter)
+    _log_handlers.append(console)
+    try:
+        os.makedirs(os.path.dirname(log_file), exist_ok=True)
+        file_handler = logging.handlers.RotatingFileHandler(
+            log_file, maxBytes=max_bytes, backupCount=backup_count, encoding="utf-8")
+        file_handler.setFormatter(formatter)
+        _log_handlers.append(file_handler)
+    except OSError as e:
+        file_handler = None
+        console_only_reason = e
+    for handler in _log_handlers:
+        log.addHandler(handler)
+    if file_handler is None:
+        log.error(f"Cannot write log file {log_file} ({console_only_reason}); logging to the console only.")
+# --- End Logging ---
 
 
 # --- Cached Regex and Lookups ---
@@ -119,8 +159,8 @@ class BoardsDetected(GUIAction):
         self.boards = boards
         self.error = error
 class CommandComplete(GUIAction):
-    def __init__(self, board_idx, command_type, success, message, extra_info=None):
-        self.board_idx = board_idx
+    def __init__(self, board, command_type, success, message, extra_info=None):
+        self.board = board  # the BoardConnection, so a result can't land on the wrong panel after a rescan
         self.command_type = command_type
         self.success = success
         self.message = message
@@ -173,6 +213,11 @@ class BoardConnection:
         self.stop_event = threading.Event()
         self._start_command_processor() # Start processor on init
 
+    @property
+    def label(self):
+        """How this board is named in the log, e.g. 'Chamber 3 /dev/ttyACM2'."""
+        return f"Chamber {self.chamber_number} {self.port}"
+
     def _connect(self):
         """Synchronous connect attempt (called within locked context)."""
         if self.is_connected: return True
@@ -196,13 +241,13 @@ class BoardConnection:
             self.last_error = f"Serial Error: {str(e)}"
             self.is_connected = False
             self.serial_conn = None
-            print(f"[{self.port}] Connection failed: {self.last_error}")
+            log.warning(f"[{self.label}] Connection failed: {self.last_error}")
             return False
         except Exception as e:
             self.last_error = f"Unexpected Connect Error: {str(e)}"
             self.is_connected = False
             self.serial_conn = None
-            print(f"[{self.port}] Connection failed unexpectedly: {self.last_error}")
+            log.error(f"[{self.label}] Connection failed unexpectedly: {self.last_error}")
             return False
 
     def _disconnect(self):
@@ -210,7 +255,7 @@ class BoardConnection:
         if self.serial_conn:
             # print(f"[{self.port}] Closing serial connection...") # Less verbose
             try: self.serial_conn.close()
-            except Exception as e: print(f"[{self.port}] Error closing serial port: {e}")
+            except Exception as e: log.warning(f"[{self.label}] Error closing serial port: {e}")
         self.is_connected = False
         self.serial_conn = None
         # print(f"[{self.port}] Disconnected.") # Less verbose
@@ -254,8 +299,8 @@ class BoardConnection:
 
                 except (serial.SerialTimeoutException, TimeoutError, IOError, serial.SerialException, ConnectionError) as e:
                     retries += 1
-                    self.last_error = f"Comm Error (Retry {retries}/{self.MAX_RETRIES}): {e}"
-                    print(f"[{self.port}] {self.last_error}")
+                    self.last_error = f"Comm Error (attempt {retries} of {self.MAX_RETRIES + 1}): {e}"
+                    log.warning(f"[{self.label}] {self.last_error}")
                     self._disconnect() # Disconnect on any communication error
                     if retries > self.MAX_RETRIES:
                         return False, f"Max retries exceeded: {self.last_error}"
@@ -263,7 +308,7 @@ class BoardConnection:
 
                 except Exception as e: # Catch unexpected errors
                     self.last_error = f"Unexpected Send/Receive Error: {e}"
-                    print(f"[{self.port}] {self.last_error}. Disconnecting.")
+                    log.error(f"[{self.label}] {self.last_error}. Disconnecting.")
                     self._disconnect()
                     return False, self.last_error
 
@@ -274,6 +319,8 @@ class BoardConnection:
         """Executes the command and handles communication."""
         success = False
         message = "Command execution failed"
+        command_str = f"{command_type} {args}"
+        started = time.monotonic()
         try:
             if command_type == self.CMD_SETALL:
                 command_str = f"{self.CMD_SETALL} {' '.join(map(str, args))}"
@@ -286,11 +333,20 @@ class BoardConnection:
                         self.fan_speed = args
                         self.fan_enabled = args > 0
         except Exception as e:
-             print(f"[{self.port}] Error executing command {command_type}: {e}")
+             log.error(f"[{self.label}] Error executing command {command_type}: {e}")
              success = False; message = f"Execution Error: {e}"
 
+        # Audit trail: one line per command with its outcome
+        elapsed = time.monotonic() - started
+        if success:
+            log.info(f"CMD chamber={self.chamber_number} serial={self.serial_number} port={self.port} "
+                     f"sent='{command_str}' result=OK time={elapsed:.2f}s")
+        else:
+            log.error(f"CMD chamber={self.chamber_number} serial={self.serial_number} port={self.port} "
+                      f"sent='{command_str}' result=FAILED ({message}) time={elapsed:.2f}s")
+
         # Report result via GUI Queue
-        self.gui_queue.put(CommandComplete(board_idx, command_type, success, message))
+        self.gui_queue.put(CommandComplete(self, command_type, success, message))
 
 
     def _start_command_processor(self):
@@ -308,7 +364,7 @@ class BoardConnection:
             self.stop_event.set()
             self.command_queue.put((None, None, None)) # Sentinel
             self.command_processor_thread.join(timeout=1.5) # Shorter join timeout
-            if self.command_processor_thread.is_alive(): print(f"[{self.port}] Warning: Cmd processor thread join timed out.")
+            if self.command_processor_thread.is_alive(): log.warning(f"[{self.label}] Warning: Cmd processor thread join timed out.")
             self.command_processor_thread = None
             # print(f"[{self.port}] Command processor stopped.") # Less verbose
 
@@ -322,7 +378,7 @@ class BoardConnection:
                 self.command_queue.task_done()
             except queue.Empty: continue
             except Exception as e:
-                print(f"[{self.port}] Error in command processor loop: {e}")
+                log.error(f"[{self.label}] Error in command processor loop: {e}")
                 self.gui_queue.put(StatusUpdate(f"Cmd Proc Error ({self.port}): {e}", is_error=True))
                 time.sleep(0.5)
         # print(f"[{self.port}] Command processor thread exiting.") # Less verbose
@@ -357,6 +413,8 @@ class LEDControlGUI:
     """Main GUI application - Optimized for performance."""
 
     def __init__(self, root):
+        setup_logging()
+        log.info(f"SpecAC-HT starting. Log file: {LOG_FILE}")
         self.root = root
         self.root.title("SpecAC-HT Control System")
         self.root.geometry("1400x900")
@@ -372,6 +430,8 @@ class LEDControlGUI:
         self.boards = []
         self.board_frames = []
         self.led_entries = {}
+        self.board_status_labels = {}   # board index -> status line inside the chamber panel
+        self.board_failing_since = {}   # BoardConnection -> time text of its first failure in a row
         self.chamber_to_board_idx = {}
         self.serial_to_board_idx = {}
         self.master_on = True
@@ -417,7 +477,7 @@ class LEDControlGUI:
         """Setup and cache TTK styles"""
         self.style = ttk.Style()
         try: self.style.theme_use('clam')
-        except tk.TclError: print("Warning: 'clam' theme not available, using default.")
+        except tk.TclError: log.warning("Warning: 'clam' theme not available, using default.")
 
         # Configure styles using cached fonts and colors
         # Check if attributes exist before using them
@@ -425,7 +485,7 @@ class LEDControlGUI:
             self.style.configure('Header.TLabel', font=self.cached_fonts['header'])
             self.style.configure('Subheader.TLabel', font=self.cached_fonts['subheader'])
         else:
-            print("Error: cached_fonts missing during setup_styles")
+            log.error("Error: cached_fonts missing during setup_styles")
             self.style.configure('Header.TLabel', font=('Helvetica', 16, 'bold'))
             self.style.configure('Subheader.TLabel', font=('Helvetica', 12, 'bold'))
 
@@ -437,7 +497,7 @@ class LEDControlGUI:
             self.style.configure('ActiveSchedule.TFrame', background=self.cached_colors['active_bg'])
             self.style.configure('InactiveSchedule.TFrame', background=self.cached_colors['inactive_bg'])
         else:
-            print("Error: cached_colors missing during setup_styles")
+            log.error("Error: cached_colors missing during setup_styles")
 
     def create_font_cache(self):
         """Create cached font configurations"""
@@ -478,7 +538,7 @@ class LEDControlGUI:
                     BOARD_SERIAL_CACHE[port_info.serial_number] = port_info.device
         except Exception as e:
             self.set_status(f"Error initializing port cache: {e}", is_error=True)
-            print(f"Error initializing port cache: {e}")
+            log.error(f"Error initializing port cache: {e}")
 
     def load_chamber_mapping(self):
         """Load the chamber to serial number mapping."""
@@ -498,16 +558,16 @@ class LEDControlGUI:
                                 if not serial_num: raise ValueError("Serial number empty")
                                 self.chamber_mapping[serial_num] = chamber_num
                                 self.reverse_chamber_mapping[chamber_num] = serial_num
-                            except ValueError as ve: print(f"Warn: Invalid mapping line {line_num}: '{line}' - {ve}")
+                            except ValueError as ve: log.warning(f"Warn: Invalid mapping line {line_num}: '{line}' - {ve}")
                 self.set_status(f"Loaded mapping for {len(self.chamber_mapping)} chambers.")
             else:
                 warning_msg = f"Chamber mapping file not found: {SERIAL_MAPPING_FILE}"
-                print(warning_msg)
+                log.warning(warning_msg)
                 self.set_status(warning_msg, is_error=True)
         except Exception as e:
             error_msg = f"Error loading chamber mapping: {str(e)}"
             self.set_status(error_msg, is_error=True)
-            print(error_msg)
+            log.error(error_msg)
 
     def create_gui(self):
         """Create the main GUI layout"""
@@ -616,19 +676,19 @@ class LEDControlGUI:
 
             # Cleanup connections (This will stop command processors and close ports)
             boards_to_cleanup = list(self.boards) # Copy list
-            print(f"Cleaning up {len(boards_to_cleanup)} board connections...")
+            log.info(f"Cleaning up {len(boards_to_cleanup)} board connections...")
             cleanup_threads = []
             for i, board in enumerate(boards_to_cleanup):
                 thread = threading.Thread(target=board.cleanup, name=f"Cleanup-{board.port}")
                 cleanup_threads.append(thread); thread.start()
             for thread in cleanup_threads:
                 thread.join(timeout=2.5) # Reduced timeout
-                if thread.is_alive(): print(f"Warn: Cleanup thread {thread.name} timed out.")
-            print("Board cleanup finished.")
+                if thread.is_alive(): log.warning(f"Warn: Cleanup thread {thread.name} timed out.")
+            log.info("Board cleanup finished.")
 
             # print("Destroying root window...") # Less verbose
             self.root.destroy()
-            print("Application closed.")
+            log.info("Application closed.")
         # else: print("Quit cancelled.") # Less verbose
 
     def next_page(self):
@@ -664,7 +724,7 @@ class LEDControlGUI:
         current_page_idx = self.current_page
 
         if current_page_idx in self.page_frames: self.page_frames[current_page_idx].tkraise()
-        else: print(f"Error: Page frame {current_page_idx} not found.")
+        else: log.error(f"Error: Page frame {current_page_idx} not found.")
 
         start_board_idx = current_page_idx * self.boards_per_page
         end_board_idx = min(start_board_idx + self.boards_per_page, num_boards_total)
@@ -687,6 +747,7 @@ class LEDControlGUI:
             except tk.TclError: pass
         self.board_frames = []
         self.led_entries.clear(); self.channel_time_entries.clear()
+        self.board_status_labels.clear(); self.board_failing_since.clear()
         self.channel_schedule_vars.clear(); self.channel_schedule_frames.clear()
         self.chamber_to_board_idx.clear(); self.serial_to_board_idx.clear()
         self.channel_schedules.clear(); self.last_schedule_state.clear()
@@ -698,7 +759,7 @@ class LEDControlGUI:
 
         # --- Pre-cache values used in the loop ---
         if not hasattr(self, 'widget_sizes') or not hasattr(self, 'board_layout'):
-             print("Error: widget_sizes or board_layout not initialized in create_board_frames!")
+             log.error("Error: widget_sizes or board_layout not initialized in create_board_frames!")
              self.widget_sizes = WIDGET_SIZES # Attempt fallback
              self.board_layout = BOARD_LAYOUT # Attempt fallback
 
@@ -789,6 +850,11 @@ class LEDControlGUI:
             apply_button = ttk.Button(board_frame, text="Apply", command=lambda b=i: self.apply_board_settings(b))
             apply_button.grid(row=NUM_LED_CHANNELS, column=0, pady=(8, 4), sticky="ew")
 
+            # Communication status line (updated as commands complete)
+            status_label = ttk.Label(board_frame, text="No commands sent yet", font=font_small, anchor=tk.W)
+            status_label.grid(row=NUM_LED_CHANNELS + 1, column=0, sticky="ew")
+            self.board_status_labels[i] = status_label
+
         # --- Finalize ---
         self.current_page = 0
         self.update_page_display()
@@ -811,12 +877,12 @@ class LEDControlGUI:
             self.set_status(self.cmd_messages['scheduler_stop'])
             if self.adaptive_check_timer: self.root.after_cancel(self.adaptive_check_timer)
             self.adaptive_check_timer = None
-            print("Scheduler stopped.")
+            log.info("Scheduler stopped.")
         else:
             self.scheduler_running = True
             self.scheduler_button_var.set("Stop Scheduler")
             self.set_status(self.cmd_messages['scheduler_start'])
-            print("Scheduler started.")
+            log.info("Scheduler started.")
             self.schedule_check() # Start first check
 
     def start_scheduler(self):
@@ -861,7 +927,7 @@ class LEDControlGUI:
                         self.last_schedule_state[cache_key] = {"active": active, "last_check": current_dt}
                         self.gui_queue.put(SchedulerUpdate(board_idx, cn, active))
                         boards_to_update.add(board_idx)
-                except Exception as e: print(f"Err schedule {board_idx}-{cn}: {e}")
+                except Exception as e: log.error(f"Err schedule {board_idx}-{cn}: {e}")
         if boards_to_update: self.apply_settings_to_multiple_boards(sorted(boards_to_update))
         self.scheduler_check_interval = self.calculate_adaptive_interval(min_diff)
 
@@ -899,6 +965,7 @@ class LEDControlGUI:
             try: frame.destroy()
             except tk.TclError: pass
         self.board_frames = []; self.led_entries.clear(); self.channel_time_entries.clear()
+        self.board_status_labels.clear(); self.board_failing_since.clear()
         self.channel_schedule_vars.clear(); self.channel_schedule_frames.clear()
         self.chamber_to_board_idx.clear(); self.serial_to_board_idx.clear()
         self.channel_schedules.clear(); self.last_schedule_state.clear()
@@ -918,14 +985,14 @@ class LEDControlGUI:
                     if port and sn: boards_created.append(BoardConnection(port, sn, self.gui_queue, cn))
             self.gui_queue.put(BoardsDetected(boards_created))
         except Exception as e:
-            error_msg = f"Error during board scan: {e}"; print(f"Scan Worker Error: {error_msg}")
+            error_msg = f"Error during board scan: {e}"; log.error(f"Scan Worker Error: {error_msg}")
             self.gui_queue.put(BoardsDetected([], error=error_msg))
 
     def detect_xiao_boards(self):
         """Detect connected XIAO boards and assign chamber numbers."""
         results = []
         try: board_ports = list_board_ports()
-        except Exception as e: print(f"Error listing ports: {e}"); self.gui_queue.put(StatusUpdate(f"Error listing ports: {e}", True)); return []
+        except Exception as e: log.error(f"Error listing ports: {e}"); self.gui_queue.put(StatusUpdate(f"Error listing ports: {e}", True)); return []
         temp_ids = set(); existing_chambers = set(self.chamber_mapping.values())
         for port, sn in board_ports:
             cn = self.chamber_mapping.get(sn)
@@ -1053,7 +1120,7 @@ class LEDControlGUI:
                 b_data["schedule"] = s_data
                 settings[key] = b_data
         except Exception as e:
-            err = f"Error collecting settings: {e}"; print(f"Export Error: {err}")
+            err = f"Error collecting settings: {e}"; log.error(f"Export Error: {err}")
             self.gui_queue.put(FileOperationComplete('export', False, err)); return
         threading.Thread(target=self._export_settings_worker, args=(f_path, settings), daemon=True).start()
 
@@ -1064,7 +1131,7 @@ class LEDControlGUI:
             os.makedirs(os.path.dirname(file_path), exist_ok=True)
             with open(file_path, 'w') as f: json.dump(settings_data, f, indent=4, sort_keys=True)
         except Exception as e: error = f"Error writing file: {e}"
-        if error: print(f"Export error: {error}"); self.gui_queue.put(FileOperationComplete('export', False, error))
+        if error: log.error(f"Export error: {error}"); self.gui_queue.put(FileOperationComplete('export', False, error))
         else: self.gui_queue.put(FileOperationComplete('export', True, file_path))
 
     def import_settings(self):
@@ -1083,7 +1150,7 @@ class LEDControlGUI:
          except FileNotFoundError: error = f"File not found: {os.path.basename(file_path)}"
          except json.JSONDecodeError as e: error = f"Invalid JSON: {e}"
          except Exception as e: error = f"Error reading file: {e}"
-         if error: print(f"Import error: {error}"); self.gui_queue.put(FileOperationComplete('import', False, error))
+         if error: log.error(f"Import error: {error}"); self.gui_queue.put(FileOperationComplete('import', False, error))
          else: self.gui_queue.put(RunOnMain(lambda d=settings, p=file_path: self._apply_imported_settings_to_ui(d, p)))
 
     def _apply_imported_settings_to_ui(self, imported_settings, file_path):
@@ -1135,7 +1202,7 @@ class LEDControlGUI:
                                     self.fan_button_var.set("Turn Fans OFF" if self.fans_on else "Turn Fans ON")
                                     fan_ui_updated = True; applied += 1
                      except (ValueError, tk.TclError): pass
-        except Exception as e: error = f"Error applying settings to UI: {e}"; print(f"Import Apply Error: {error}")
+        except Exception as e: error = f"Error applying settings to UI: {e}"; log.error(f"Import Apply Error: {error}")
         # --- Send Result ---
         if error: self.gui_queue.put(FileOperationComplete('import', False, error))
         else:
@@ -1187,7 +1254,7 @@ class LEDControlGUI:
                  status_text = f"Error: {msg}" if is_err else msg
                  self.status_var.set(status_text[:200]) # Limit status length
         except tk.TclError: pass
-        except Exception as e: print(f"Error updating status bar: {e}")
+        except Exception as e: log.error(f"Error updating status bar: {e}")
         self.status_update_batch = []
 
     def update_channel_schedule(self, board_idx, channel_name):
@@ -1198,7 +1265,7 @@ class LEDControlGUI:
         sched_var = self.channel_schedule_vars.get((board_idx, channel_name))
         on_entry = self.channel_time_entries.get((board_idx, channel_name, "on"))
         off_entry = self.channel_time_entries.get((board_idx, channel_name, "off"))
-        if not sched_var: print(f"Error: Checkbox var missing {board_idx}-{channel_name}"); return
+        if not sched_var: log.error(f"Error: Checkbox var missing {board_idx}-{channel_name}"); return
 
         try:
             is_enabled = sched_var.get()
@@ -1219,8 +1286,8 @@ class LEDControlGUI:
             action = "enabled" if is_enabled else "disabled"
             self.set_status(f"Schedule {action} for {chamber}-{channel_name}")
             self.root.after(10, lambda idx=board_idx: self.apply_board_settings(idx))
-        except tk.TclError: print(f"Warn: Widget error updating schedule {board_idx}-{channel_name}")
-        except Exception as e: print(f"Error updating schedule {board_idx}-{channel_name}: {e}")
+        except tk.TclError: log.warning(f"Warn: Widget error updating schedule {board_idx}-{channel_name}")
+        except Exception as e: log.error(f"Error updating schedule {board_idx}-{channel_name}: {e}")
 
     def is_time_between(self, check_time_str, start_time_str_hhmm, end_time_str_hhmm):
         """Check if check_time (HH:MM) is between start/end (HH:MM) (exclusive end)."""
@@ -1232,6 +1299,36 @@ class LEDControlGUI:
             if start_m < end_m: return start_m <= check_m < end_m # Normal interval
             else: return check_m >= start_m or check_m < end_m # Wraparound interval
         except: return False # Invalid format -> False
+
+    def _handle_command_result(self, action):
+        """Show a board command's outcome in its chamber panel and the status bar.
+        No popup: with nobody at the screen, popups would pile up. Details are in the log."""
+        if action.board not in self.boards: return  # result from a connection replaced by a rescan
+        idx = self.boards.index(action.board)
+        chamber = action.board.chamber_number or (idx + 1)
+        prefix = f"Chamber {chamber}:"
+        now_text = datetime.now().strftime("%H:%M")
+        if action.success:
+            self.board_failing_since.pop(action.board, None)
+            msg = f"{prefix} "
+            if action.command_type == BoardConnection.CMD_SETALL: msg += "LEDs updated."
+            elif action.command_type == BoardConnection.CMD_FAN_SET: msg += "Fan updated."
+            else: msg += f"{action.command_type} OK."
+            if action.extra_info: msg += f" ({action.extra_info})"
+            self.set_status(msg)
+            panel_text, color = f"OK {now_text}", self.cached_colors['success']
+        else:
+            since = self.board_failing_since.setdefault(action.board, now_text)
+            if action.message.startswith("Board Error"):
+                panel_text = f"Board error {now_text}: {action.message[len('Board Error: '):]}"[:45]
+            else:
+                panel_text = f"No response since {since}"
+            color = self.cached_colors['error']
+            self.set_status(f"{prefix} {action.command_type} failed - {action.message}", True)
+        label = self.board_status_labels.get(idx)
+        try:
+            if label and label.winfo_exists(): label.config(text=panel_text, foreground=color)
+        except tk.TclError: pass
 
     def process_gui_queue(self):
         """Process GUI action queue."""
@@ -1251,21 +1348,7 @@ class LEDControlGUI:
                     if self.boards and not self.master_on:
                         self.apply_all_settings()
                     if not action.error: self.set_status(f"Scan complete: Found {len(self.boards)} board(s).")
-                elif isinstance(action, CommandComplete):
-                    if action.board_idx >= len(self.boards): continue
-                    chamber = self.boards[action.board_idx].chamber_number or (action.board_idx + 1)
-                    prefix = f"Chamber {chamber}:"
-                    if action.success:
-                        msg = f"{prefix} "
-                        if action.command_type == BoardConnection.CMD_SETALL: msg += "LEDs updated."
-                        elif action.command_type == BoardConnection.CMD_FAN_SET: msg += "Fan updated."
-                        else: msg += f"{action.command_type} OK."
-                        if action.extra_info: msg += f" ({action.extra_info})"
-                        self.set_status(msg)
-                    else:
-                        err_msg = f"{prefix} {action.command_type} Error - {action.message}"
-                        messagebox.showerror(f"Command Error ({prefix})", f"Cmd: {action.command_type}\nError: {action.message}")
-                        self.set_status(err_msg, True)
+                elif isinstance(action, CommandComplete): self._handle_command_result(action)
                 elif isinstance(action, FileOperationComplete):
                     op = action.operation_type.capitalize()
                     if action.success:
@@ -1297,10 +1380,10 @@ class LEDControlGUI:
                 # --- End Handle Actions ---
                 self.gui_queue.task_done()
         except queue.Empty: pass
-        except Exception as e: print(f"FATAL Error processing GUI queue: {e}"); import traceback; traceback.print_exc(); self.set_status(f"GUI Error: {e}", True)
+        except Exception as e: log.exception(f"Error processing GUI queue: {e}"); self.set_status(f"GUI Error: {e}", True)
         # Schedule next check
         try: self.root.after(self.queue_check_interval, self.process_gui_queue)
-        except tk.TclError: print("Queue Check: Root window destroyed.")
+        except tk.TclError: log.info("Queue Check: Root window destroyed.")
 
     def duty_cycle_from_percentage(self, percentage):
         """Convert percentage (0-100) to duty cycle (0-4095)."""

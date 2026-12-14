@@ -30,6 +30,7 @@ PORTS_FILE = os.path.join(TMP, "ports.json")
 SIM_LOG = os.path.join(TMP, "simulator.log")
 EXPORT_FILE = os.path.join(TMP, "export.json")
 os.environ["SPECAC_SIM_PORTS"] = PORTS_FILE
+os.environ["SPECAC_DATA_DIR"] = TMP  # keep test logs out of ~/Documents
 
 import threading  # noqa: E402
 import tkinter as tk  # noqa: E402
@@ -179,6 +180,15 @@ def enable_schedule(chamber, channel, on_hhmm, off_hhmm):
     app.update_channel_schedule(i, channel)
 
 
+def panel_text(chamber):
+    return app.board_status_labels[index_of(chamber)].cget("text")
+
+
+def log_text():
+    with open(appmod.LOG_FILE, encoding="utf-8") as f:
+        return f.read()
+
+
 def total_commands():
     return sum(len(b.commands) for b in sim.boards)
 
@@ -271,18 +281,44 @@ def scenario():
           ok and red is not None and red.get(), f"chamber 1 shows {ui_levels(1)}")
     yield pause(1.0)
 
-    # 7. Rescan, then close
+    # 7. Rescan
     before = [list(b.duties) for b in sim.boards]
     app.scan_boards()
     ok = yield wait(lambda: len(app.boards) == 4 and not app.background_operations.get("scan"), 20)
     yield pause(1.0)
     check("7a Rescan finds the boards again and leaves their outputs alone",
           ok and [b.duties for b in sim.boards] == before, sim.status())
+    # 10. A board that stops answering: no popup, its own panel shows it, the log records it
+    yield pause(1.0)
+    for chamber, levels in ((1, levels_1), (2, levels_2), (3, levels_3)):
+        set_levels(chamber, levels)  # a rescan currently resets the screen to 0 (fixed in step 6)
+    app.toggle_all_lights()  # off, so every chamber gets a command
+    ok = yield wait(lambda: all(b.duties == [0] * 6 for b in sim.boards), 15)
+    ok = ok and (yield wait(lambda: all(panel_text(c).startswith("OK") for c in (1, 2, 3)), 5))
+    check("10a every chamber panel shows OK after a successful command", ok,
+          str({c: panel_text(c) for c in (1, 2, 3)}))
+    sim.mute(2)
+    app.toggle_all_lights()  # on again
+    ok = yield wait(lambda: panel_text(2).startswith("No response since"), 25)
+    check("10b a muted chamber shows 'No response since' in its own panel", ok, panel_text(2))
+    check("10c the other chambers still show OK", all(panel_text(c).startswith("OK") for c in (1, 3)),
+          str({c: panel_text(c) for c in (1, 3)}))
+    check("10d the failure is logged with its retries",
+          "attempt 1 of 3" in log_text() and "attempt 3 of 3" in log_text() and "result=FAILED" in log_text() and "chamber=2" in log_text())
+    sim.mute(2, False)
+    app.apply_board_settings(index_of(2))
+    ok = yield wait(lambda: panel_text(2).startswith("OK") and sim_board(2).duties == duties(levels_2), 20)
+    check("10e after it answers again, Apply brings it back to OK", ok, panel_text(2))
+    check("10f every command is in the audit log",
+          f"chamber=1 serial={sim_board(1).serial}" in log_text() and "sent='SETALL 409 819 1228 1638 2047 2457' result=OK" in log_text())
+
+    # 7b. Close the app
+    final = [list(b.duties) for b in sim.boards]
     count = total_commands()
     app.on_closing()
     time.sleep(1.0)
     check("7b Closing the app sends nothing; boards keep their last values",
-          total_commands() == count and [b.duties for b in sim.boards] == before, sim.status())
+          total_commands() == count and [b.duties for b in sim.boards] == final, sim.status())
 
     check("8 no error dialogs appeared", not errors_shown(), str(errors_shown()))
     check("9 no Tk calls from background threads", not offthread_tk_calls,
