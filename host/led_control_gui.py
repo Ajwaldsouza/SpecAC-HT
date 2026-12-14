@@ -136,6 +136,11 @@ class FileOperationComplete(GUIAction):
         self.success = success
         self.message = message
         self.data = data
+class RunOnMain(GUIAction):
+    """Ask the main (Tk) thread to run a callback. Background threads must use
+    this instead of calling Tk (including root.after) themselves."""
+    def __init__(self, callback):
+        self.callback = callback
 # --- End GUI Action Classes ---
 
 
@@ -819,16 +824,17 @@ class LEDControlGUI:
         if not self.scheduler_running: self.toggle_scheduler()
 
     def schedule_check(self):
-        """Periodic scheduler check."""
+        """Periodic scheduler check (runs on the main thread)."""
         if self.adaptive_check_timer: self.root.after_cancel(self.adaptive_check_timer)
         self.adaptive_check_timer = None
         if not self.scheduler_running: return
-        threading.Thread(target=self._schedule_check_worker, daemon=True, name="SchedulerCheck").start()
+        self._run_schedule_check()
         next_delay = max(50, self.scheduler_check_interval)
         self.adaptive_check_timer = self.root.after(next_delay, self.schedule_check)
 
-    def _schedule_check_worker(self):
-        """Background worker for schedule checking."""
+    def _run_schedule_check(self):
+        """Check every enabled channel schedule and re-apply boards whose state changed.
+        At most 16 boards x 6 channels, so it is cheap enough for the main thread."""
         current_dt = datetime.now()
         current_time_hhmm = current_dt.strftime("%H:%M")
         min_diff = float('inf')
@@ -856,7 +862,7 @@ class LEDControlGUI:
                         self.gui_queue.put(SchedulerUpdate(board_idx, cn, active))
                         boards_to_update.add(board_idx)
                 except Exception as e: print(f"Err schedule {board_idx}-{cn}: {e}")
-        if boards_to_update: self.root.after(0, lambda b=list(boards_to_update): self.apply_settings_to_multiple_boards(b))
+        if boards_to_update: self.apply_settings_to_multiple_boards(sorted(boards_to_update))
         self.scheduler_check_interval = self.calculate_adaptive_interval(min_diff)
 
     def calculate_adaptive_interval(self, min_time_diff_minutes):
@@ -885,7 +891,7 @@ class LEDControlGUI:
         threads = [threading.Thread(target=b.cleanup, name=f"Disc-{b.port}") for b in boards_to_disconnect]
         for t in threads: t.start()
         for t in threads: t.join()  # Release the old ports before rediscovering them.
-        self.root.after(10, self._start_scan_worker)
+        self.gui_queue.put(RunOnMain(self._start_scan_worker))
 
     def _clear_gui_elements(self):
         """Clears GUI elements related to boards."""
@@ -1078,7 +1084,7 @@ class LEDControlGUI:
          except json.JSONDecodeError as e: error = f"Invalid JSON: {e}"
          except Exception as e: error = f"Error reading file: {e}"
          if error: print(f"Import error: {error}"); self.gui_queue.put(FileOperationComplete('import', False, error))
-         else: self.root.after(0, lambda d=settings, p=file_path: self._apply_imported_settings_to_ui(d, p))
+         else: self.gui_queue.put(RunOnMain(lambda d=settings, p=file_path: self._apply_imported_settings_to_ui(d, p)))
 
     def _apply_imported_settings_to_ui(self, imported_settings, file_path):
         """Applies loaded settings to the UI (main thread)."""
@@ -1236,6 +1242,7 @@ class LEDControlGUI:
                 processed += 1
                 # --- Handle Actions ---
                 if isinstance(action, StatusUpdate): self.set_status(action.message, action.is_error)
+                elif isinstance(action, RunOnMain): action.callback()
                 elif isinstance(action, BoardsDetected):
                     self.background_operations.pop('scan', None) # Clear scan flag
                     self.boards = action.boards if not action.error else []

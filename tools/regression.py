@@ -31,8 +31,31 @@ SIM_LOG = os.path.join(TMP, "simulator.log")
 EXPORT_FILE = os.path.join(TMP, "export.json")
 os.environ["SPECAC_SIM_PORTS"] = PORTS_FILE
 
+import threading  # noqa: E402
 import tkinter as tk  # noqa: E402
 import led_control_gui as appmod  # noqa: E402
+
+# --- Thread guard: record any Tk call made from a background thread ---
+# Tkinter must only be used from the main thread. These wrappers still run the
+# call, but note the method and thread so check 9 can report it.
+offthread_tk_calls = []
+
+
+def _guard(cls, name):
+    original = getattr(cls, name)
+
+    def guarded(self, *args, **kwargs):
+        if threading.current_thread() is not threading.main_thread():
+            offthread_tk_calls.append(f"{cls.__name__}.{name} from thread {threading.current_thread().name}")
+        return original(self, *args, **kwargs)
+    setattr(cls, name, guarded)
+
+
+for _cls, _names in ((tk.Misc, ("after", "after_idle", "after_cancel", "winfo_exists", "update", "update_idletasks")),
+                     (tk.Variable, ("get", "set")), (tk.StringVar, ("get",)), (tk.BooleanVar, ("get", "set")),
+                     (tk.Entry, ("get", "insert", "delete"))):
+    for _n in _names:
+        _guard(_cls, _n)
 
 CHANNELS = appmod.LED_CHANNEL_NAMES
 CHAMBER_OF_SIM_BOARD = {1: 1, 2: 2, 3: 3}  # simulator board number -> chamber; board 4 is unmapped
@@ -262,6 +285,8 @@ def scenario():
           total_commands() == count and [b.duties for b in sim.boards] == before, sim.status())
 
     check("8 no error dialogs appeared", not errors_shown(), str(errors_shown()))
+    check("9 no Tk calls from background threads", not offthread_tk_calls,
+          "; ".join(sorted(set(offthread_tk_calls))))
 
 
 try:
