@@ -236,7 +236,7 @@ cd ~/SpecAC-HT
 python3 -m unittest discover host/tests
 ```
 
-- **Works if:** the last lines are `Ran 140 tests in ...s` and `OK`. A few lines of log text above them are normal.
+- **Works if:** the last lines are `Ran 141 tests in ...s` and `OK`. A few lines of log text above them are normal.
 - **If it ends with `FAILED`:** keep the output and don't go on.
 
 ### D2. Full regression run

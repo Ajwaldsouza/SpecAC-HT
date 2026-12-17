@@ -315,6 +315,20 @@ class StatusTellsTheTruth(unittest.TestCase):
         self.assertEqual(self.rig.lines(), [setall(RED=40), "FAN_SET 50", "FAN_STATUS"])
         self.assertGreen()
 
+    def test_reconnect_invalidates_the_readout_when_the_app_does_not_set_the_fan(self):
+        rig = self.rig
+        board = rig.board(2)
+        app = rig.app([board], {2: chamber({"RED": 40})})
+        board.send_led_command([0, 0, 1638, 0, 0, 0], 1)  # LEDs only: the fan is the board's own
+        rig.inventory(app)
+        self.assertEqual(app.panel_status(board)[1], gui.UI_COLORS["success"])
+        with board.lock:
+            board._disconnect(); board._connect()
+        board.request_sync(1); rig.pump(app)  # LEDs resent on the new connection, no check yet
+        text, colour = app.panel_status(board)
+        self.assertNotEqual(colour, gui.UI_COLORS["success"], text)
+        self.assertIn("pending", text)
+
     def test_readout_from_before_a_fan_change_is_not_shown(self):
         self.board.set_fan_speed_command(80, 0); self.rig.pump(self.app)
         text = self.assertNotGreen()
