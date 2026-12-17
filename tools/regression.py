@@ -148,7 +148,8 @@ def run_in_mainloop(scenario):
 
 
 def duties(percentages):
-    return [appmod.DUTY_CYCLE_LOOKUP[p] for p in percentages]
+    """PCA9685 duties, worked out here rather than taken from the app."""
+    return [int(p / 100 * 4095) for p in percentages]
 
 
 def sim_board(chamber):
@@ -736,14 +737,34 @@ def poll(condition, timeout):
     return condition()
 
 
+CHANNEL_ORDER = ["UV", "FAR_RED", "RED", "WHITE", "GREEN", "BLUE"]  # SETALL order on the board
+
+
+def independent_duties(cfg, now, master_on):
+    """What a chamber should run at 'now', worked out here and not with the app's
+    compute_duties, so an error shared by the app and its tests would still show."""
+    if not master_on:
+        return [0] * 6
+    minutes = lambda hhmm: int(hhmm[:2]) * 60 + int(hhmm[3:])
+    out = []
+    for channel in CHANNEL_ORDER:
+        sched = cfg["schedule"][channel]
+        lit = True
+        if sched["enabled"]:
+            t, on, off = minutes(now), minutes(sched["on_time"]), minutes(sched["off_time"])
+            lit = on == off or (on <= t < off if on < off else (t >= on or t < off))
+        out.append(int(cfg["intensity"][channel] / 100 * 4095) if lit else 0)
+    return out
+
+
 def expected_outputs(chambers=(1, 2, 3)):
     """What each mapped chamber should run now, from the saved file."""
-    doc = appmod.parse_settings_document(read_saved())
+    doc = read_saved()
     now = dt.datetime.now().strftime("%H:%M")
-    fan = doc["fan"]["speed"] if doc["fan"] and doc["fan"]["enabled"] else 0
+    fan = doc["fan"]["speed"] if doc.get("fan") and doc["fan"]["enabled"] else 0
     if chambers is None:
-        chambers = [c for c in MAPPED if c in doc["chambers"]]
-    return {c: (list(appmod.compute_duties(doc["chambers"][c], now, doc["master_on"])), fan) for c in chambers}
+        chambers = [c for c in MAPPED if f"chamber_{c}" in doc]
+    return {c: (independent_duties(doc[f"chamber_{c}"], now, doc["master_on"]), fan) for c in chambers}
 
 
 def scramble():
@@ -783,11 +804,11 @@ def long_phase():
         for c in MAPPED:
             sim.replug(c)
         plugged = time.time()
-        ok = poll(lambda: restored(expected), 45)
+        ok = poll(lambda: restored(expected), 40)
         took = time.time() - plugged
         check(f"15a [long] all {len(expected)} chambers absent at start, plugged in together: "
               "each gets its own values within one 30 s interval",
-              started and len(expected) == len(MAPPED) and ok and took <= 40 and total_commands() > sent_while_absent,
+              started and len(expected) == len(MAPPED) and ok and took <= 35 and total_commands() > sent_while_absent,
               f"started {started}; took {took:.1f} s; wrong: "
               f"{[(c, sim_board(c).duties, sim_board(c).fan) for c in expected if [sim_board(c).duties, sim_board(c).fan] != list(expected[c])]}")
         check("15b [long] the unmapped board got no command", len(writes(sim.board(UNMAPPED))) == unmapped_before,
@@ -797,10 +818,10 @@ def long_phase():
         b.saved_duties, b.saved_fan = [7] * 6, 99
         sim.reboot(2)
         rebooted = time.time()
-        ok = poll(lambda: [b.duties, b.fan] == [expected[2][0], expected[2][1]], 45)
+        ok = poll(lambda: [b.duties, b.fan] == [expected[2][0], expected[2][1]], 40)
         took = time.time() - rebooted
         check("15c [long] a board that resets by itself is corrected within one 30 s interval",
-              ok and took <= 40, f"took {took:.1f} s; got {b.duties} fan {b.fan}")
+              ok and took <= 35, f"took {took:.1f} s; got {b.duties} fan {b.fan}")
     finally:
         kill_app(proc)
 
@@ -812,7 +833,7 @@ def process_phase():
     log_start = len(log_text())
     proc = start_app()
     try:
-        ok = poll(lambda: restored(expected), 40)
+        ok = poll(lambda: restored(expected), 35)
         later = log_text()[log_start:]
         check("14c a fresh start sends every chamber its saved settings and resumes the scheduler",
               ok and "Resuming the scheduler" in later and "Scheduler started." in later,
@@ -827,7 +848,7 @@ def process_phase():
     scramble()
     proc = start_app()
     try:
-        ok = poll(lambda: restored(expected), 40)
+        ok = poll(lambda: restored(expected), 35)
         check("14f after kill -9 and a restart every chamber gets its settings back", ok,
               f"got {[(sim_board(c).duties, sim_board(c).fan) for c in (1, 2, 3)]}")
     finally:

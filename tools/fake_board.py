@@ -24,6 +24,10 @@ Control commands, typed into the simulator (or written to the --control FIFO):
     stall N           board N's fan tach reads 0 rpm (stalled fan, or tach not wired)
     unstall N         board N's tach works again
     forget N          board N loses its saved values (a later reboot brings it back all off)
+    i2cfail N         board N's LED driver stops answering on I2C: SETALL replies ERR:[Errno 5] EIO
+    i2cok N           board N's LED driver answers again
+    noreply N         board N carries out its next command but its reply is lost
+    drop N            board N's next command is lost on the way (not carried out, no reply)
     quit
 
 macOS and Linux only (uses pseudo-terminals).
@@ -47,6 +51,18 @@ UNMAPPED_SERIAL_PREFIX = "SIMUNMAPPED"
 LINE_END = b"\r\n"  # MicroPython's print() ends lines with CR LF over USB
 MAX_DUTY = 4095
 NUM_CHANNELS = 6
+FAN_PWM_TOP = 4999  # MicroPython 1.25 on the RP2040 at 125 MHz: 25 kHz PWM gives TOP = 4999
+
+
+def fan_readback(percent):
+    """What FAN_STATUS reports after FAN_SET percent, as the firmware computes it.
+    set_fan_speed stores int(p/100*65535); MicroPython rounds that to the PWM
+    compare register (TOP+1 steps) and duty_u16() recomputes it from the register;
+    FAN_STATUS then truncates. The result is always p or p-1 (50 reads 50, 1 reads 0)."""
+    duty = int((percent / 100.0) * 65535)
+    cc = (duty * (FAN_PWM_TOP + 1) + 65535 // 2) // 65535
+    duty_read = (cc * 65535 + (FAN_PWM_TOP + 1) // 2) // (FAN_PWM_TOP + 1)
+    return int((duty_read / 65535) * 100)
 
 
 def mapped_serials(chambers):
@@ -73,6 +89,8 @@ class FakeBoard:
         self.saved_fan = 0
         self.muted = False
         self.tach_broken = False  # FAN_STATUS reports 0 pulses (stalled fan or tach not wired)
+        self.i2c_failed = False   # the LED driver does not answer: SETALL fails with ERR
+        self.faults = []          # per incoming command: "noreply" (done, reply lost) or "drop" (lost)
         self.buffer = b""
         self.commands = []      # (time, command line, reply or None)
         self.past_devices = set()  # every port name this board has had
@@ -201,12 +219,20 @@ class Simulator:
                     b = self.board(args[0])
                     b.saved_duties, b.saved_fan = [0] * NUM_CHANNELS, 0
                 return f"board {args[0]} lost its saved values; 'reboot {args[0]}' brings it back with all off"
+            if cmd in ("i2cfail", "i2cok"):
+                with self.lock:
+                    self.board(args[0]).i2c_failed = cmd == "i2cfail"
+                return f"board {args[0]} LED driver {'fails' if cmd == 'i2cfail' else 'answers again'}"
+            if cmd in ("noreply", "drop"):
+                with self.lock:
+                    self.board(args[0]).faults.append(cmd)
+                return f"board {args[0]}: next command {'loses its reply' if cmd == 'noreply' else 'is lost'}"
             if cmd == "quit":
                 self._stop.set(); return "stopping"
         except (IndexError, ValueError):
             pass
         return ("commands: status | unplug N | replug N | reboot N | mute N | unmute N | "
-                "stall N | unstall N | forget N | quit")
+                "stall N | unstall N | forget N | i2cfail N | i2cok N | noreply N | drop N | quit")
 
     # --- internals ---
     def _plug(self, b):
@@ -293,7 +319,16 @@ class Simulator:
             b.commands.append((time.time(), line, None))
             self._log(b, f"<- {line}   (muted, no reply)")
             return
+        fault = b.faults.pop(0) if b.faults else None
+        if fault == "drop":
+            b.commands.append((time.time(), line, None))
+            self._log(b, f"<- {line}   (lost on the way)")
+            return
         reply = self._execute(b, line)
+        if fault == "noreply":
+            b.commands.append((time.time(), line, None))
+            self._log(b, f"<- {line}   -> {reply} (reply lost)")
+            return
         b.commands.append((time.time(), line, reply))
         try:
             os.write(b.master, reply.encode() + LINE_END)
@@ -308,6 +343,8 @@ class Simulator:
             if parts[0] == "SETALL" and len(parts) == 7:
                 values = [int(x) for x in parts[1:7]]
                 for i, v in enumerate(values):  # channels are written one by one; a bad value stops part-way
+                    if b.i2c_failed:
+                        raise OSError("[Errno 5] EIO")  # what MicroPython's I2C raises
                     if not 0 <= v <= MAX_DUTY:
                         raise ValueError("Out of range")
                     b.duties[i] = v
@@ -325,13 +362,12 @@ class Simulator:
                 b.fan = b.saved_fan = 0
                 return "OK"
             if parts[0] == "FAN_STATUS":
-                duty = int(b.fan / 100 * 65535)         # as set_fan_speed() stores it
-                percent = int(duty / 65535 * 100)       # as FAN_STATUS reads it back: 40 -> 39
+                percent = fan_readback(b.fan)
                 pulses_per_second = 0 if b.tach_broken else round(3800 * b.fan / 100 / 30)  # 2 pulses per turn
                 return f"FAN:{percent}:{pulses_per_second}"
             return "ERR:INVALID_CMD"
         except Exception as e:
-            return f"ERR:{e}"
+            return f"ERR:{e.args[0] if isinstance(e, OSError) and e.args else e}"
 
 
 def main():
