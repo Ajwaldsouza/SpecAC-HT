@@ -12,6 +12,8 @@ Run it:
     python3 tools/fake_board.py
     SPECAC_SIM_PORTS=<ports file it prints> python3 host/led_control_gui.py
 
+By default the GUI uses ~/Documents/SpecAC-HT-Simulator/ for this session.
+
 Control commands, typed into the simulator (or written to the --control FIFO):
     status            every board's port, LED duties and fan setting
     unplug N          disconnect board N (numbered 1.. in start-up order)
@@ -335,6 +337,7 @@ def main():
         sim.add_control_fifo(args.control)
     print(f"\nSimulating {len(serials)} boards. Start the app with:\n"
           f"  SPECAC_SIM_PORTS={args.ports_file} python3 host/led_control_gui.py\n"
+          f"Default simulator data folder: ~/Documents/SpecAC-HT-Simulator/\n"
           f"Type 'help' for control commands.\n", flush=True)
     try:
         if sys.stdin.isatty():

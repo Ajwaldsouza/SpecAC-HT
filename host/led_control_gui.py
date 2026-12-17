@@ -77,8 +77,26 @@ except NameError: # Handle case where __file__ is not defined (e.g., interactive
     PROJECT_ROOT = os.path.dirname(SCRIPT_DIR) # May need adjustment depending on structure
 SERIAL_MAPPING_FILE = os.path.join(PROJECT_ROOT, "microcontroller", "microcontroller_serial.txt")
 DEFAULT_DOCUMENTS_PATH = os.path.join(os.path.expanduser("~"), "Documents")
-# Logs (and later saved settings) live here. SPECAC_DATA_DIR overrides it, e.g. for tests.
-DATA_DIR = os.environ.get("SPECAC_DATA_DIR") or os.path.join(DEFAULT_DOCUMENTS_PATH, "SpecAC-HT")
+SIM_PORTS_ENV = "SPECAC_SIM_PORTS"
+
+def data_directory():
+    """Keep simulator autosaves and logs separate, even with an inherited production path."""
+    production = os.path.join(DEFAULT_DOCUMENTS_PATH, "SpecAC-HT")
+    requested = os.environ.get("SPECAC_DATA_DIR") or production
+    if os.environ.get(SIM_PORTS_ENV):
+        def is_production(path):
+            try:
+                return os.path.samefile(path, production)
+            except FileNotFoundError:
+                return os.path.realpath(path) == os.path.realpath(production)
+
+        if is_production(requested):
+            requested = os.path.join(DEFAULT_DOCUMENTS_PATH, "SpecAC-HT-Simulator")
+            if is_production(requested):
+                raise ValueError("Simulator folder points to the live settings folder")
+    return requested
+
+DATA_DIR = data_directory()
 LOG_DIR = os.path.join(DATA_DIR, "logs")
 LOG_FILE = os.path.join(LOG_DIR, "specac.log")
 # --- End File Paths ---
@@ -131,7 +149,6 @@ ZERO_DUTY_CYCLES = tuple([0] * NUM_LED_CHANNELS) # Use tuple for immutable zero 
 # --- Board Discovery ---
 XIAO_VID = 0x2E8A  # MicroPython on RP2040
 XIAO_PID = 0x0005
-SIM_PORTS_ENV = "SPECAC_SIM_PORTS"  # Test hook: path to the ports file written by tools/fake_board.py
 
 def list_board_ports():
     """Return (device, serial_number) for every connected chamber board.
@@ -237,6 +254,11 @@ def parse_chamber_settings(cfg):
         out["schedule"][channel] = {"on_time": on_t, "off_time": off_t, "enabled": enabled}
     return out
 
+def parse_fan_settings(fan):
+    if not isinstance(fan, dict) or not isinstance(fan.get("enabled"), bool):
+        raise ValueError(f"fan settings invalid: {fan!r}")
+    return {"enabled": fan["enabled"], "speed": _check_percent(fan.get("speed"), "fan speed")}
+
 def parse_settings_document(doc):
     """Read a saved settings document. Raises ValueError if it is unusable as a
     whole. Chambers with invalid data are left out and listed in 'problems'."""
@@ -247,9 +269,7 @@ def parse_settings_document(doc):
         raise ValueError("master_on and scheduler_running must be true or false")
     fan = doc.get("fan")
     if fan is not None:
-        if not isinstance(fan, dict) or not isinstance(fan.get("enabled"), bool):
-            raise ValueError(f"fan settings invalid: {fan!r}")
-        fan = {"enabled": fan["enabled"], "speed": _check_percent(fan.get("speed"), "fan speed")}
+        fan = parse_fan_settings(fan)
     chambers, problems = {}, []
     for key, cfg in doc.items():
         if key in SETTINGS_GLOBAL_KEYS: continue
@@ -263,6 +283,46 @@ def parse_settings_document(doc):
         except ValueError as e: problems.append(f"{key}: {e}")
     return {"chambers": chambers, "master_on": master_on, "scheduler_running": scheduler_running,
             "fan": fan, "problems": problems}
+
+def parse_import_document(doc, mapped_chambers):
+    """Imports are all-or-nothing. Unlike startup, never silently skip a bad chamber."""
+    if not isinstance(doc, dict):
+        raise ValueError("Expected a settings object")
+    fan = parse_fan_settings(doc["fan"]) if "fan" in doc else None
+    # Older exports stored a copy of the common fan setting under each chamber.
+    for key, cfg in doc.items():
+        if key in SETTINGS_GLOBAL_KEYS:
+            continue
+        match = CHAMBER_NUM_PATTERN.fullmatch(key)
+        if not match or int(match[1]) not in mapped_chambers or key != f"chamber_{int(match[1])}":
+            raise ValueError(f"Unknown or unmapped chamber: {key}")
+        if not isinstance(cfg, dict):
+            raise ValueError(f"{key} must be a settings object")
+        if "fan" in cfg:
+            local = parse_fan_settings(cfg["fan"])
+            if fan is not None and local != fan:
+                raise ValueError("Conflicting fan settings. The app uses one speed for all fans.")
+            fan = local
+        for group in ("intensity", "schedule"):
+            values = cfg.get(group)
+            if not isinstance(values, dict) or set(values) != set(LED_CHANNEL_NAMES):
+                raise ValueError(f"{key} needs {group} for exactly the six LED channels")
+    parsed = parse_settings_document(doc)
+    if parsed["problems"]:
+        raise ValueError("\n".join(parsed["problems"]))
+    for number, cfg in parsed["chambers"].items():
+        for channel, sched in cfg["schedule"].items():
+            for field in ("on_time", "off_time"):
+                if not re.fullmatch(r"[0-9]{2}:[0-9]{2}", sched[field]):
+                    raise ValueError(f"Chamber {number} {channel} {field} must be HH:MM")
+    if not parsed["chambers"] and fan is None and not {"master_on", "scheduler_running"}.intersection(doc):
+        raise ValueError("No settings found")
+    parsed["fan"] = fan
+    # An older export with no global switches must preserve the current ones.
+    for key in ("master_on", "scheduler_running"):
+        if key not in doc:
+            parsed[key] = None
+    return parsed
 
 def build_settings_document(chamber_settings, master_on, scheduler_running, fan):
     """The document saved to SETTINGS_FILE. Unmapped boards (temporary IDs) are left
@@ -368,6 +428,7 @@ class BoardConnection:
 
     def __init__(self, port, serial_number, gui_queue, chamber_number=None):
         self.port = port
+        self.present = port is not None  # last USB inventory, independent of an open serial connection
         self.serial_number = serial_number
         self.chamber_number = chamber_number
         self.gui_queue = gui_queue
@@ -631,10 +692,16 @@ class BoardConnection:
             self.desired_fan = int(percentage); self._force_fan = True
         self.request_sync(board_idx)
 
+    def clear_led_request(self):
+        """Release an OFF override when there is no setting to restore on reconnect."""
+        with self.state_lock:
+            self.desired_leds = None
+            self._force_leds = False
+
     def request_sync(self, board_idx=None):
         """Queue one SYNC unless one is already waiting (it will send the newest values)."""
         with self.state_lock:
-            if self._sync_queued: return
+            if not self.present or self._sync_queued: return
             self._sync_queued = True
         self.queue_command(self.CMD_SYNC, None, board_idx)
 
@@ -669,6 +736,8 @@ class LEDControlGUI:
         log.info(f"SpecAC-HT starting. Log file: {LOG_FILE}")
         self.root = root
         self.root.title("SpecAC-HT Control System")
+        if os.environ.get(SIM_PORTS_ENV):
+            self.root.title("SpecAC-HT Control System (Simulator)")
         self.root.geometry("1400x900")
 
         self.gui_queue = queue.Queue()
@@ -874,16 +943,6 @@ class LEDControlGUI:
         self.page_container = ttk.Frame(boards_area_frame)
         self.page_container.pack(expand=True, fill=tk.BOTH, padx=5, pady=5)
         self.page_frames = {}
-        num_pages = (MAX_BOARDS + self.boards_per_page - 1) // self.boards_per_page
-        cols_per_page = self.board_layout['cols_per_page']
-        rows_per_page = self.board_layout['rows_per_page']
-        for page_id in range(num_pages):
-            page_frame = ttk.Frame(self.page_container)
-            page_frame.place(x=0, y=0, relwidth=1, relheight=1)
-            for c in range(cols_per_page): page_frame.columnconfigure(c, weight=1, minsize=180)
-            for r in range(rows_per_page): page_frame.rowconfigure(r, weight=1, minsize=250)
-            self.page_frames[page_id] = page_frame
-        if 0 in self.page_frames: self.page_frames[0].tkraise()
 
         # --- Fan Control Frame ---
         fan_frame = ttk.LabelFrame(main_frame, text="Fan Controls")
@@ -1044,7 +1103,13 @@ class LEDControlGUI:
             shown = self.chamber_settings.get(chamber_num) or default_chamber_settings()  # what the screen starts with
 
             page_id = i // boards_per_page
-            if page_id not in self.page_frames: continue
+            # Extra unmapped devices must not displace a missing chamber's panel.
+            if page_id not in self.page_frames:
+                page = ttk.Frame(self.page_container)
+                page.place(x=0, y=0, relwidth=1, relheight=1)
+                for c in range(cols_per_page): page.columnconfigure(c, weight=1, minsize=180)
+                for r in range(self.board_layout['rows_per_page']): page.rowconfigure(r, weight=1, minsize=250)
+                self.page_frames[page_id] = page
 
             page_frame = self.page_frames[page_id]
             row_in_page = (i % boards_per_page) // cols_per_page
@@ -1106,6 +1171,8 @@ class LEDControlGUI:
             status_label = ttk.Label(board_frame, text="No commands sent yet", font=font_small, anchor=tk.W)
             status_label.grid(row=NUM_LED_CHANNELS + 1, column=0, sticky="ew")
             self.board_status_labels[i] = status_label
+            if not board.present:
+                status_label.config(text="Disconnected, retrying", foreground=self.cached_colors['error'])
 
         # --- Finalize ---
         self.current_page = 0
@@ -1121,10 +1188,19 @@ class LEDControlGUI:
         self.set_status(status_msg + "...")
         # OFF darkens every chamber. ON restores chambers that have settings; a chamber
         # the app has never been given values for is not sent zeros.
-        targets = [i for i, b in enumerate(self.boards)
-                   if not self.master_on or b.chamber_number in self.chamber_settings]
-        self.apply_settings_to_multiple_boards(targets)
+        self.restore_light_outputs()
         self.save_settings()
+
+    def restore_light_outputs(self):
+        targets = []
+        for i, board in enumerate(self.boards):
+            if not self.master_on or board.chamber_number in self.chamber_settings:
+                targets.append(i)
+            else:
+                board.clear_led_request()
+        if targets:
+            log.info(f"Sending saved settings to chambers {[self.boards[i].chamber_number for i in targets]}")
+            self.apply_settings_to_multiple_boards(targets)
 
     def toggle_scheduler(self):
         """Enable or disable the scheduler globally."""
@@ -1137,6 +1213,9 @@ class LEDControlGUI:
             log.info("Scheduler stopped.")
             self.save_settings()
         else:
+            # Apply and master controls may have changed outputs while stopped.
+            # Re-evaluate every enabled channel on the first tick after a start.
+            self.last_schedule_state.clear()
             self.scheduler_running = True
             self.scheduler_button_var.set("Stop Scheduler")
             self.set_status(self.cmd_messages['scheduler_start'])
@@ -1241,7 +1320,7 @@ class LEDControlGUI:
             detected_info = self.detect_xiao_boards()
             if detected_info:
                 for port, sn, cn in detected_info:
-                    if port and sn: boards_created.append(BoardConnection(port, sn, self.gui_queue, cn))
+                    if sn: boards_created.append(BoardConnection(port, sn, self.gui_queue, cn))
             self.gui_queue.put(BoardsDetected(boards_created))
         except Exception as e:
             error_msg = f"Error during board scan: {e}"; log.error(f"Scan Worker Error: {error_msg}")
@@ -1251,7 +1330,13 @@ class LEDControlGUI:
         """Detect connected XIAO boards and assign chamber numbers."""
         results = []
         try: board_ports = list_board_ports()
-        except Exception as e: log.error(f"Error listing ports: {e}"); self.gui_queue.put(StatusUpdate(f"Error listing ports: {e}", True)); return []
+        except Exception as e:
+            log.error(f"Error listing ports: {e}")
+            self.gui_queue.put(StatusUpdate(f"Error listing ports: {e}", True))
+            board_ports = []
+        # Give missing boards the same settings, schedule and retry path as live boards.
+        detected = {sn for _, sn in board_ports}
+        results.extend([None, sn, cn] for sn, cn in self.chamber_mapping.items() if sn not in detected)
         temp_ids = set(); existing_chambers = set(self.chamber_mapping.values())
         for port, sn in board_ports:
             cn = self.chamber_mapping.get(sn)
@@ -1415,21 +1500,7 @@ class LEDControlGUI:
         f_path = filedialog.asksaveasfilename(initialdir=DEFAULT_DOCUMENTS_PATH, defaultextension=".json", filetypes=[("JSON files", "*.json")], title="Save Settings")
         if not f_path: self.set_status("Export cancelled."); return
         self.set_status(self.cmd_messages['export_start'])
-        settings = {}
-        try:
-            for idx, board in enumerate(self.boards):
-                key = f"chamber_{board.chamber_number}" if board.chamber_number else f"board_{idx}"
-                # Export what is applied (running), not unapplied edits on screen
-                applied = self.chamber_settings.get(board.chamber_number) or default_chamber_settings()
-                settings[key] = {
-                    "intensity": {cn: applied["intensity"][cn] for cn in LED_CHANNEL_NAMES},
-                    "schedule": {cn: {"on_time": applied["schedule"][cn]["on_time"],
-                                      "off_time": applied["schedule"][cn]["off_time"],
-                                      "enabled": bool(applied["schedule"][cn]["enabled"])} for cn in LED_CHANNEL_NAMES},
-                    "fan": {"enabled": board.fan_enabled, "speed": board.fan_speed}}
-        except Exception as e:
-            err = f"Error collecting settings: {e}"; log.error(f"Export Error: {err}")
-            self.gui_queue.put(FileOperationComplete('export', False, err)); return
+        settings = self.settings_snapshot()
         threading.Thread(target=self._export_settings_worker, args=(f_path, settings), daemon=True).start()
 
     def _export_settings_worker(self, file_path, settings_data):
@@ -1462,61 +1533,68 @@ class LEDControlGUI:
          else: self.gui_queue.put(RunOnMain(lambda d=settings, p=file_path: self._apply_imported_settings_to_ui(d, p)))
 
     def _apply_imported_settings_to_ui(self, imported_settings, file_path):
-        """Applies loaded settings to the UI (main thread)."""
-        if not self.boards: self.gui_queue.put(FileOperationComplete('import', False, "No boards.")); return
-        applied = 0; skipped = set(); fan_found = False; error = None; fan_ui_updated = False
+        """Confirm a validated snapshot before changing any widgets or applied state."""
+        if not self.boards:
+            self.gui_queue.put(FileOperationComplete('import', False, "No boards."))
+            return
         try:
-            for key, cfg in imported_settings.items():
-                if key in SETTINGS_GLOBAL_KEYS: continue  # app-wide keys of a saved settings file
-                match = CHAMBER_NUM_PATTERN.match(key)
-                idx = self.chamber_to_board_idx.get(int(match.group(1))) if match else None
-                if idx is None or idx >= len(self.boards): skipped.add(key); continue
-                board = self.boards[idx]
-                # Intensity
-                if "intensity" in cfg and isinstance(cfg["intensity"], dict):
-                    for cn, val in cfg["intensity"].items():
-                        if cn in LED_CHANNELS:
-                            entry = self.led_entries.get((idx, cn))
-                            if entry:
-                                try:
-                                    p_val = int(val)
-                                    if 0 <= p_val <= 100 and entry.winfo_exists(): entry.delete(0, tk.END); entry.insert(0, str(p_val)); applied += 1
-                                except (ValueError, tk.TclError): pass
-                # Schedule
-                if "schedule" in cfg and isinstance(cfg["schedule"], dict):
-                     for cn, chan_sched in cfg["schedule"].items():
-                          if cn in LED_CHANNELS and isinstance(chan_sched, dict):
-                               on_t = chan_sched.get("on_time", "08:00"); off_t = chan_sched.get("off_time", "00:00"); en = bool(chan_sched.get("enabled", False))
-                               if not self.validate_internal_time_format(on_t): on_t = "08:00"
-                               if not self.validate_internal_time_format(off_t): off_t = "00:00"
-                               on_t_ui = on_t.replace(":", ""); off_t_ui = off_t.replace(":", "")
-                               on_e=self.channel_time_entries.get((idx,cn,"on")); off_e=self.channel_time_entries.get((idx,cn,"off")); en_v=self.channel_schedule_vars.get((idx,cn))
-                               try:
-                                    if on_e and on_e.winfo_exists(): on_e.delete(0, tk.END); on_e.insert(0, on_t_ui)
-                                    if off_e and off_e.winfo_exists(): off_e.delete(0, tk.END); off_e.insert(0, off_t_ui)
-                                    if en_v: en_v.set(en)
-                                    applied += 1
-                               except tk.TclError: pass
-                # Fan
-                if "fan" in cfg and isinstance(cfg["fan"], dict):
-                     fan_data = cfg["fan"]; speed = fan_data.get("speed", 50); fan_en = bool(fan_data.get("enabled", False)); fan_found = True
-                     try:
-                          v_speed = int(speed)
-                          if 0 <= v_speed <= 100:
-                               board.fan_speed = v_speed; board.fan_enabled = fan_en
-                               if not fan_ui_updated:
-                                    self.fan_speed_var.set(str(v_speed)); self.fans_on = fan_en
-                                    self.fan_button_var.set("Turn Fans OFF" if self.fans_on else "Turn Fans ON")
-                                    fan_ui_updated = True; applied += 1
-                     except (ValueError, tk.TclError): pass
-        except Exception as e: error = f"Error applying settings to UI: {e}"; log.error(f"Import Apply Error: {error}")
-        # --- Send Result ---
-        if error: self.gui_queue.put(FileOperationComplete('import', False, error))
+            settings = parse_import_document(imported_settings, self.chamber_to_board_idx)
+        except ValueError as e:
+            self.gui_queue.put(FileOperationComplete('import', False, str(e)))
+            return
+        chambers = settings["chambers"]
+        master = settings["master_on"]
+        running = settings["scheduler_running"]
+        fan = settings["fan"]
+        summary = [f"Import {os.path.basename(file_path)}?"]
+        if chambers:
+            summary.append("Replace LED settings and schedules for chambers " +
+                           ", ".join(map(str, sorted(chambers))) + ".")
+        if master is not None:
+            summary.append("All lights override: " + ("released" if master else "OFF"))
+        if running is not None:
+            summary.append("Scheduler: " + ("running" if running else "stopped"))
+        if fan is not None:
+            summary.append("All mapped fans: " + (f"{fan['speed']}%" if fan["enabled"] else "OFF"))
+        summary.append("Send to boards now?")
+        if not messagebox.askyesno("Send Imported Settings", "\n".join(summary)):
+            self.set_status("Import cancelled.")
+            return
+
+        self.chamber_settings.update(chambers)
+        for number, cfg in chambers.items():
+            idx = self.chamber_to_board_idx[number]
+            for channel in LED_CHANNEL_NAMES:
+                schedule = cfg["schedule"][channel]
+                entry = self.led_entries[idx, channel]
+                entry.delete(0, tk.END)
+                entry.insert(0, str(cfg["intensity"][channel]))
+                for side in ("on", "off"):
+                    entry = self.channel_time_entries[idx, channel, side]
+                    entry.delete(0, tk.END)
+                    entry.insert(0, schedule[side + "_time"].replace(":", ""))
+                self.channel_schedule_vars[idx, channel].set(schedule["enabled"])
+                self.last_schedule_state.pop((idx, channel), None)
+                self.channel_schedule_frames[idx, channel].config(style="ScheduleBase.TFrame")
+                self.refresh_edit_colours(idx, channel)
+
+        if master is not None and master != self.master_on:
+            self.master_on = master
+            self.master_button_var.set("All Lights OFF" if master else "All Lights ON")
+            self.restore_light_outputs()
         else:
-             msg = f"Applied {applied} settings from {os.path.basename(file_path)}."
-             if skipped: msg += f" Skipped: {', '.join(skipped)}."
-             data = {'applied_count': applied, 'fan_settings_found': fan_found}
-             self.gui_queue.put(FileOperationComplete('import', True, msg, data))
+            self.apply_settings_to_multiple_boards([self.chamber_to_board_idx[n] for n in chambers])
+        if fan is not None:
+            self.fans_on = fan["enabled"]
+            self.fan_applied_speed = fan["speed"]
+            self.fan_speed_var.set(str(self.fan_applied_speed))
+            self.fan_button_var.set("Turn Fans OFF" if self.fans_on else "Turn Fans ON")
+            self.restore_fan_outputs()
+        self.set_status(f"Imported {os.path.basename(file_path)}.")
+        if running is not None and running != self.scheduler_running:
+            self.toggle_scheduler()  # also saves the complete import
+        else:
+            self.save_settings()
 
     def set_status(self, message, is_error=False):
         """Update status bar using batched updates."""
@@ -1597,12 +1675,16 @@ class LEDControlGUI:
                  f"{'running' if self.resume_scheduler else 'stopped'}.")
         return problem
 
-    def save_settings(self):
-        """Write the applied settings to SETTINGS_FILE (after every applied change)."""
+    def settings_snapshot(self):
+        """Use the same applied values for manual export and automatic restart."""
         fan = None
         if self.fan_applied_speed is not None:
-            fan = {"enabled": bool(self.fans_on), "speed": int(self.fan_applied_speed)}
-        doc = build_settings_document(self.chamber_settings, self.master_on, self.scheduler_running, fan)
+            fan = {"enabled": self.fans_on, "speed": self.fan_applied_speed}
+        return build_settings_document(self.chamber_settings, self.master_on, self.scheduler_running, fan)
+
+    def save_settings(self):
+        """Write the applied settings after every applied change."""
+        doc = self.settings_snapshot()
         try:
             save_settings_file(SETTINGS_FILE, doc)
         except (OSError, TypeError, ValueError) as e:
@@ -1614,12 +1696,11 @@ class LEDControlGUI:
         Chambers with no saved settings are left alone, unless All Lights is OFF,
         which holds every chamber dark. The saved fan speed goes to every mapped
         chamber; unmapped boards (temporary IDs) get no fan command."""
-        targets = [i for i, b in enumerate(self.boards)
-                   if not self.master_on or b.chamber_number in self.chamber_settings]
-        if targets:
-            log.info(f"Sending saved settings to chambers {[self.boards[i].chamber_number for i in targets]}")
-            self.apply_settings_to_multiple_boards(targets)
-        if self.fan_applied_speed is not None:  # fans: mapped chambers only, like the LED settings
+        self.restore_light_outputs()
+        self.restore_fan_outputs()
+
+    def restore_fan_outputs(self):
+        if self.fan_applied_speed is not None:
             speed = self.fan_applied_speed if self.fans_on else 0
             for i, board in enumerate(self.boards):
                 if board.chamber_number is not None and board.chamber_number < TEMP_CHAMBER_START:
@@ -1630,12 +1711,39 @@ class LEDControlGUI:
         its desired values (a missed schedule change, a board that stopped answering).
         Confirmed boards get nothing, so their flash is not rewritten."""
         self.reconcile_timer = None
-        for board in list(self.boards):
-            if board.needs_sync():
-                log.info(f"[{board.label}] has not confirmed its settings; resending")
-                board.request_sync()
+        if self.boards and not self.background_operations.get('inventory'):
+            self.background_operations['inventory'] = True
+            threading.Thread(target=self._check_inventory, args=(self.boards,), daemon=True).start()
         try: self.reconcile_timer = self.root.after(TIMINGS['reconcile'], self.reconcile_boards)
         except tk.TclError: pass  # window closed
+
+    def _check_inventory(self, boards):
+        try:
+            serials = {sn for _, sn in list_board_ports()}
+        except Exception as e:
+            log.warning(f"Could not check USB inventory: {e}")
+            serials = None
+        self.gui_queue.put(RunOnMain(lambda: self._reconcile_inventory(boards, serials)))
+
+    def _reconcile_inventory(self, boards, serials):
+        self.background_operations.pop('inventory', None)
+        if boards is not self.boards: return  # manual scan superseded this inventory
+        for idx, board in enumerate(boards):
+            if serials is not None and board.present != (board.serial_number in serials):
+                board.present = board.serial_number in serials
+                label = self.board_status_labels[idx]
+                if board.present:
+                    log.info(f"[{board.label}] USB board detected")
+                    label.config(text="Connected", foreground=self.cached_colors['normal'])
+                else:
+                    log.warning(f"[{board.label}] USB board disconnected")
+                    label.config(text="Disconnected, retrying", foreground=self.cached_colors['error'])
+                # An observed disconnect may be a power cycle. Reconfirm on return.
+                with board.state_lock:
+                    board.confirmed_leds = board.confirmed_fan = None
+            if board.present and board.needs_sync():
+                log.info(f"[{board.label}] has not confirmed its settings; resending")
+                board.request_sync()
 
     def _handle_command_result(self, action):
         """Show a board command's outcome in its chamber panel and the status bar.
@@ -1687,20 +1795,16 @@ class LEDControlGUI:
                         self.resume_scheduler = False
                         log.info("Resuming the scheduler (it was running when settings were saved).")
                         self.start_scheduler()
-                    if not action.error: self.set_status(f"Scan complete: Found {len(self.boards)} board(s).")
+                    if not action.error:
+                        missing = [str(b.chamber_number) for b in self.boards if not b.present]
+                        summary = f"Scan complete: Found {len(self.boards) - len(missing)} board(s)."
+                        if missing: summary += " Disconnected: " + ", ".join(missing)
+                        self.set_status(summary)
                 elif isinstance(action, CommandComplete): self._handle_command_result(action)
                 elif isinstance(action, FileOperationComplete):
                     op = action.operation_type.capitalize()
                     if action.success:
-                        if action.operation_type == 'import':
-                            self.set_status(f"Import successful: {action.message}")
-                            if action.data and action.data['applied_count'] > 0:
-                                apply_q = f"Loaded/Applied {action.data['applied_count']} settings to interface.\nSend to boards now?"
-                                if action.data.get('fan_settings_found'): apply_q += "\n(Fan settings included.)"
-                                if messagebox.askyesno("Send Imported Settings", apply_q):
-                                     self.apply_all_settings()
-                                     if action.data.get('fan_settings_found'): self.apply_fan_settings()
-                        elif action.operation_type == 'export':
+                        if action.operation_type == 'export':
                              self.set_status(f"Exported to {os.path.basename(action.message)}")
                              messagebox.showinfo("Export Successful", f"Settings exported to:\n{action.message}")
                     else: # Error

@@ -101,7 +101,7 @@ At boot, `deploy/start_specac.sh` waits up to 2 minutes for the clock to be sync
 
 1. Start the LED Control GUI application
 2. The app scans at startup. Click "Scan" to repeat discovery
-3. The interface will show each detected chamber with individual controls
+3. The interface shows each mapped chamber, including a disconnected panel for any missing board. Every 30 seconds the app checks for returning boards by serial number. A board that missed startup receives its latest applied settings, including any All Lights OFF override, without a manual scan.
 
 ### Controlling LEDs
 
@@ -116,7 +116,7 @@ At boot, `deploy/start_specac.sh` waits up to 2 minutes for the clock to be sync
 
 1. Enter the ON and OFF times for a channel as four digits (for example, `2000` and `0800` for an overnight window)
 2. Check "En" to use that channel’s times (this applies that channel’s schedule at once). If you change the times later, click "Apply" to use them. Times must be four digits; "Apply" refuses an incomplete time and says which one
-3. Click "Start Scheduler" and leave the app running for automatic transitions. The ON minute is included and the OFF minute is excluded. Equal times select the full day
+3. Click "Start Scheduler" and leave the app running for automatic transitions. Each start immediately recalculates enabled channels using the current time and applied values. All Lights OFF still takes precedence. The ON minute is included and the OFF minute is excluded. Equal times select the full day.
 
 ### Fan Control
 
@@ -127,8 +127,10 @@ At boot, `deploy/start_specac.sh` waits up to 2 minutes for the clock to be sync
 ### Saving/Loading Settings
 
 1. Settings are saved automatically every time you apply something; there is nothing to do before closing or rescanning
-2. Use "Export" to save a copy of the applied settings to a file of your choice
-3. Use "Import" to load an exported file (or `settings.json`) onto the screen; answer "Yes" to send and apply it
+2. Use "Export" to save the applied settings for mapped chambers and the current global controls. Temporary IDs and pending edits are excluded.
+3. Use "Import" to select an export or `settings.json`. Review the listed chambers and global controls. "Yes" applies and saves them. "No" leaves the editor and the running settings unchanged.
+4. An import replaces only the listed chambers' LED settings. Master lights and scheduler changes affect the whole installation. A fan setting applies to every mapped fan, including when an older export stores it inside a chamber. An omitted global control keeps its current value.
+5. Each imported chamber must contain intensities and schedules for all six channels. The app rejects the entire import if it finds invalid data, an unmapped chamber or conflicting fan settings.
 
 ## **Where files are kept**
 
@@ -182,7 +184,7 @@ python3 tools/regression.py
 ```
 
 The regression script runs the real app against simulated boards (macOS or Linux) and prints one line per check. It briefly opens the app's window a few times.
-To try the app by hand against simulated boards, run `python3 tools/fake_board.py` in one terminal and follow the command it prints for starting the app.
+To try the app by hand against simulated boards, run `python3 tools/fake_board.py` in one terminal and follow the command it prints for starting the app. The window title includes “Simulator”. With `SPECAC_SIM_PORTS` set, the app keeps settings and logs in `~/Documents/SpecAC-HT-Simulator/` by default. A separate `SPECAC_DATA_DIR` can be used for a disposable test run.
 
 ## **Chamber Mapping**
 

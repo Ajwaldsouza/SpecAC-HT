@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """End-to-end regression checks: the real host app against simulated boards.
 
-Runs LEDControlGUI with its window hidden, against tools/fake_board.py: three
-boards mapped to chambers 1-3 and one unmapped. Dialogs are answered
+Runs LEDControlGUI with its window hidden, against tools/fake_board.py: sixteen
+mapped boards and one unmapped. Dialogs are answered
 automatically and the app's clock is faked, so schedule changes can be
 tested without waiting. Every check compares what the simulated boards
 actually received with what they should have received.
@@ -61,7 +61,8 @@ for _cls, _names in ((tk.Misc, ("after", "after_idle", "after_cancel", "winfo_ex
         _guard(_cls, _n)
 
 CHANNELS = appmod.LED_CHANNEL_NAMES
-CHAMBER_OF_SIM_BOARD = {1: 1, 2: 2, 3: 3}  # simulator board number -> chamber; board 4 is unmapped
+MAPPED = list(range(1, appmod.MAX_BOARDS + 1))
+UNMAPPED = len(MAPPED) + 1
 
 
 # --- Fake clock: the app reads datetime.now(); the checks set it ---
@@ -148,10 +149,7 @@ def duties(percentages):
 
 
 def sim_board(chamber):
-    for number, ch in CHAMBER_OF_SIM_BOARD.items():
-        if ch == chamber:
-            return sim.board(number)
-    return sim.board(4)
+    return sim.board(chamber if chamber in MAPPED else UNMAPPED)
 
 
 def index_of(chamber):
@@ -212,9 +210,11 @@ def errors_shown():
 
 
 # --- Run ---
-serials = fake_board.mapped_serials([1, 2, 3]) + ["SIMUNMAPPED000001"]
+serials = fake_board.mapped_serials(MAPPED) + ["SIMUNMAPPED000001"]
 sim = fake_board.Simulator(serials, PORTS_FILE, log_path=SIM_LOG, echo=False)
 sim.start()
+sim.board(16).saved_duties = [123] * 6
+sim.unplug(16)
 
 root = tk.Tk()
 root.withdraw()
@@ -225,10 +225,20 @@ app = appmod.LEDControlGUI(root)
 
 def scenario():
     # 1. Scan at startup
-    ok = yield wait(lambda: len(app.boards) == 4 and not app.background_operations.get("scan"), 20)
+    ok = yield wait(lambda: len(app.boards) == len(serials) and not app.background_operations.get("scan"), 20)
     found = [b.chamber_number for b in app.boards]
-    check("1 scan finds chambers 1-3 and gives the unmapped board a temporary ID",
-          ok and found[:3] == [1, 2, 3] and found[3] >= 1000, f"found {found}")
+    check("1 scan includes all mapped chambers and gives the unmapped board a temporary ID",
+          ok and found[:-1] == MAPPED and found[-1] >= 1000, f"found {found}")
+    check("1a missing chamber 16 has its own disconnected panel",
+          not app.boards[index_of(16)].present and panel_text(16).startswith("Disconnected"))
+    app.toggle_all_lights()
+    sim.replug(16)
+    ok = yield wait(lambda: sim.board(16).duties == [0] * 6 and panel_text(16).startswith("OK"), 15)
+    check("1b late board gets master OFF automatically without a rescan",
+          ok and sim.board(16).commands[0][1] == "SETALL 0 0 0 0 0 0")
+    app.toggle_all_lights()
+    yield wait(boards_idle, 15)
+    before_2 = len(sim_board(2).commands)
 
     # 2. Apply one chamber
     levels_1 = [10, 20, 30, 40, 50, 60]
@@ -236,7 +246,7 @@ def scenario():
     app.apply_board_settings(index_of(1))
     ok = yield wait(lambda: sim_board(1).duties == duties(levels_1), 10)
     check("2 Apply sends the right SETALL to that chamber only",
-          ok and sim_board(2).commands == [], f"chamber 1 got {sim_board(1).duties}")
+          ok and len(sim_board(2).commands) == before_2, f"chamber 1 got {sim_board(1).duties}")
 
     # 3. Apply All, then All Lights OFF and ON
     levels_2 = [5, 0, 70, 0, 0, 100]
@@ -269,6 +279,19 @@ def scenario():
     ok = yield wait(lambda: sim_board(2).duties == duties([5, 0, 0, 0, 0, 100]), 15)
     check("4c at 20:00 they switch back", ok, f"got {sim_board(2).duties}")
     app.toggle_scheduler()
+    # Apply during the opposite window while stopped. Resume in the same
+    # window as the last scheduler check, with an unrelated pending edit.
+    set_clock("12:00")
+    app.apply_board_settings(index_of(2))
+    ok = yield wait(lambda: sim_board(2).duties == duties([5, 0, 70, 0, 0, 0]))
+    set_entry(app.led_entries[index_of(2), "BLUE"], 5)
+    set_clock("20:00")
+    app.start_scheduler()
+    restored_night = yield wait(lambda: sim_board(2).duties == duties([5, 0, 0, 0, 0, 100]))
+    check("4d scheduler restart restores overnight outputs and ignores pending edits",
+          ok and restored_night and ui_levels(2)[5] == "5")
+    app.toggle_scheduler()
+    set_entry(app.led_entries[index_of(2), "BLUE"], 100)
     set_clock("12:00")
 
     # 5. Fans
@@ -297,10 +320,54 @@ def scenario():
           ok and red is not None and red.get(), f"chamber 1 shows {ui_levels(1)}")
     yield pause(1.0)
 
+    # An import must not commit a different chamber's pending edit.
+    one = appmod.default_chamber_settings()
+    one["intensity"]["RED"] = 50
+    partial = {"chamber_1": one}
+    set_entry(app.led_entries[index_of(2), "RED"], 99)
+    before = len(sim_board(2).commands)
+    app._apply_imported_settings_to_ui(partial, "one.json")
+    ok = yield wait(lambda: sim_board(1).duties[2] == duties([50])[0] and boards_idle())
+    check("6c partial import leaves chamber 2 and its pending edit alone",
+          ok and ui_levels(2)[2] == "99" and len(sim_board(2).commands) == before
+          and read_saved()["chamber_2"]["intensity"]["RED"] == levels_2[2])
+
+    off = appmod.build_settings_document({1: one}, False, False, {"enabled": False, "speed": 60})
+    app.toggle_scheduler()
+    yield wait(boards_idle)
+    app._apply_imported_settings_to_ui(off, "off.json")
+    ok = yield wait(lambda: boards_idle() and all(sim_board(c).fan == 0 and
+                        sim_board(c).duties == [0] * 6 for c in MAPPED))
+    saved = read_saved()
+    check("6d imported OFF overrides, stopped scheduler and remembered fan speed survive saving",
+          ok and not app.master_on and not app.scheduler_running and not app.fans_on
+          and saved["fan"] == off["fan"] and not saved["master_on"] and not saved["scheduler_running"]
+          and saved["chamber_2"]["intensity"]["RED"] == levels_2[2])
+
+    before = total_commands()
+    appmod.messagebox.askyesno = _auto("askyesno", False)
+    app._apply_imported_settings_to_ui(exported, EXPORT_FILE)
+    appmod.messagebox.askyesno = _auto("askyesno", True)
+    yield pause(0.3)
+    check("6e declined import leaves the editor, settings, outputs and fan state alone",
+          total_commands() == before and read_saved() == saved and ui_levels(2)[2] == "99"
+          and not app.fans_on and app.fan_speed_var.get() == "60" and not app.master_on)
+
+    app._apply_imported_settings_to_ui({"chamber_1": exported["chamber_1"], "chamber_2": {}}, "bad.json")
+    ok = yield wait(lambda: bool(errors_shown()), 2)
+    check("6f invalid second chamber prevents any part of an import from being applied",
+          ok and total_commands() == before and read_saved() == saved and ui_levels(1)[2] == "50")
+    if ok: dialogs.remove(errors_shown()[-1])
+    app._apply_imported_settings_to_ui(exported, EXPORT_FILE)
+    ok = yield wait(lambda: boards_idle() and sim_board(1).duties == duties(levels_1))
+    check("6g export and import restore applied global and chamber settings",
+          ok and app.master_on and all(sim_board(c).fan == 40 for c in MAPPED)
+          and ui_levels(2)[2] == str(levels_2[2]))
+
     # 7. Rescan
     before = [list(b.duties) for b in sim.boards]
     app.scan_boards()
-    ok = yield wait(lambda: len(app.boards) == 4 and not app.background_operations.get("scan"), 20)
+    ok = yield wait(lambda: len(app.boards) == len(serials) and not app.background_operations.get("scan"), 20)
     yield pause(1.0)
     check("7a Rescan finds the boards again and leaves their outputs alone",
           ok and [b.duties for b in sim.boards] == before, sim.status())
@@ -336,8 +403,8 @@ def scenario():
     old_port = sim_board(2).device
     sim.unplug(2)
     app.apply_board_settings(index_of(2))
-    ok = yield wait(lambda: panel_text(2).startswith("No response"), 25)
-    check("11a an unplugged chamber shows 'No response' in its panel", ok, panel_text(2))
+    ok = yield wait(lambda: panel_text(2).startswith(("No response", "Disconnected")), 25)
+    check("11a an unplugged chamber shows a connection failure in its panel", ok, panel_text(2))
     sim.replug(2)
     new_port = sim_board(2).device
     levels_2b = [1, 2, 3, 4, 5, 6]
@@ -458,29 +525,28 @@ def scenario():
     # 14. Settings are saved on every applied change and survive a rescan
     unmapped = next(b for b in app.boards if b.chamber_number >= appmod.TEMP_CHAMBER_START)
     app.chamber_settings.pop(unmapped.chamber_number, None)  # as if never applied
-    sim.board(4).duties = [5] * 6  # running its own saved values
-    sent_4 = len(sim.board(4).commands)
+    sim.board(UNMAPPED).duties = [5] * 6  # running its own saved values
     app.toggle_all_lights(); yield wait(boards_idle, 15)  # OFF
-    off_ok = sim.board(4).duties == [0] * 6
-    sim.board(4).duties = [5] * 6
-    sent_4 = len(sim.board(4).commands)
+    off_ok = sim.board(UNMAPPED).duties == [0] * 6
+    sim.board(UNMAPPED).duties = [5] * 6
+    sent_unmapped = len(sim.board(UNMAPPED).commands)
     app.toggle_all_lights(); yield wait(boards_idle, 15)  # ON
     check("14h All Lights OFF darkens a chamber with no settings; ON does not send it zeros",
-          off_ok and sim.board(4).duties == [5] * 6 and len(sim.board(4).commands) == sent_4,
-          f"off ok {off_ok}; board 4 now {sim.board(4).duties}")
+          off_ok and sim.board(UNMAPPED).duties == [5] * 6 and len(sim.board(UNMAPPED).commands) == sent_unmapped,
+          f"off ok {off_ok}; unmapped board now {sim.board(UNMAPPED).duties}")
     saved = read_saved()
     check("14a every applied change is saved; unmapped boards are left out; no temporary file left",
           saved is not None
           and all(saved.get(f"chamber_{c}", {}).get("intensity") == app.chamber_settings[c]["intensity"]
                   and saved[f"chamber_{c}"]["schedule"] == app.chamber_settings[c]["schedule"] for c in (1, 2, 3))
-          and not any(k.startswith("chamber_10") for k in saved)
+          and {k for k in saved if k.startswith("chamber_")} == {f"chamber_{c}" for c in MAPPED}
           and saved.get("master_on") is True and saved.get("fan") is not None
           and not os.path.exists(appmod.SETTINGS_FILE + ".tmp"),
           json.dumps(saved)[:300])
 
     applied = {c: json.loads(json.dumps(app.chamber_settings[c])) for c in (1, 2, 3)}
     app.scan_boards()
-    ok = yield wait(lambda: len(app.boards) == 4 and not app.background_operations.get("scan"), 20)
+    ok = yield wait(lambda: len(app.boards) == len(serials) and not app.background_operations.get("scan"), 20)
     pending = appmod.UI_COLORS["pending"]
     def screen_matches(c):
         i = index_of(c)
@@ -558,7 +624,7 @@ def restored(expected):
 def process_phase():
     expected = expected_outputs()
     scramble()
-    unmapped_before = len(sim.board(4).commands)
+    unmapped_before = len(sim.board(UNMAPPED).commands)
     log_start = len(log_text())
     proc = start_app()
     try:
@@ -568,7 +634,7 @@ def process_phase():
               ok and "Resuming the scheduler" in later and "Scheduler started." in later,
               f"expected {expected}; got {[(sim_board(c).duties, sim_board(c).fan) for c in (1, 2, 3)]}")
         check("14d a board with no saved settings (unmapped) is left alone",
-              len(sim.board(4).commands) == unmapped_before, sim.board(4).commands[-1:])
+              len(sim.board(UNMAPPED).commands) == unmapped_before, sim.board(UNMAPPED).commands[-1:])
     finally:
         kill_app(proc)
 

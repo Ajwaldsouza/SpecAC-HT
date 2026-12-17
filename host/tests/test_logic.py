@@ -72,6 +72,54 @@ class ListBoardPorts(unittest.TestCase):
             os.remove(f.name)
 
 
+class SimulatorIsolation(unittest.TestCase):
+    def test_default_simulator_data_never_reads_or_replaces_real_settings(self):
+        import subprocess
+        import tempfile
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as home:
+            docs = Path(home) / "Documents"
+            real = docs / "SpecAC-HT"
+            real.mkdir(parents=True)
+            original = real / "settings.json"
+            original.write_text('{"master_on": false}')
+            env = dict(os.environ, HOME=home, SPECAC_SIM_PORTS="fake.json")
+            env.pop("SPECAC_DATA_DIR", None)
+            subprocess.run([sys.executable, "-B", "-c", """
+import led_control_gui as gui
+assert gui.load_settings_file(gui.SETTINGS_FILE) == (None, None)
+gui.setup_logging()
+gui.save_settings_file(gui.SETTINGS_FILE, {"master_on": True})
+"""], env=env, cwd=gui.SCRIPT_DIR, check=True)
+            self.assertEqual(original.read_text(), '{"master_on": false}')
+            self.assertEqual(list(real.iterdir()), [original])
+            simulated = docs / "SpecAC-HT-Simulator"
+            self.assertTrue((simulated / "settings.json").exists())
+            self.assertTrue((simulated / "logs/specac.log").exists())
+
+    def test_explicit_test_directory_and_production_default(self):
+        from unittest.mock import patch
+        real = os.path.join(gui.DEFAULT_DOCUMENTS_PATH, "SpecAC-HT")
+        with patch.dict(os.environ, SPECAC_SIM_PORTS="", SPECAC_DATA_DIR=""):
+            self.assertEqual(gui.data_directory(), real)
+            os.environ[gui.SIM_PORTS_ENV] = "fake.json"
+            os.environ["SPECAC_DATA_DIR"] = os.path.join(real, ".")
+            self.assertEqual(gui.data_directory(), real + "-Simulator")
+            os.environ["SPECAC_DATA_DIR"] = "/tmp/independent-test"
+            self.assertEqual(gui.data_directory(), "/tmp/independent-test")
+
+    def test_simulator_directory_cannot_link_to_production(self):
+        import tempfile
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as docs, patch.object(gui, "DEFAULT_DOCUMENTS_PATH", docs), \
+                patch.dict(os.environ, SPECAC_SIM_PORTS="fake.json", SPECAC_DATA_DIR=""):
+            real = os.path.join(docs, "SpecAC-HT")
+            os.mkdir(real)
+            os.symlink(real, real + "-Simulator")
+            with self.assertRaises(ValueError):
+                gui.data_directory()
+
+
 class LogRotation(unittest.TestCase):
     def test_log_file_rotates_when_full(self):
         import tempfile
@@ -231,6 +279,41 @@ class DesiredState(unittest.TestCase):
         self.board.drain()
         self.assertEqual(self.board.sent, [])
 
+    def test_late_board_gets_latest_settings_without_manual_scan(self):
+        from unittest.mock import Mock
+        app = gui.LEDControlGUI.__new__(gui.LEDControlGUI)
+        app.boards = [self.board]
+        app.board_status_labels = {0: Mock()}
+        app.background_operations = {}
+        app.cached_colors = gui.UI_COLORS
+        self.board.present = False
+        self.board.send_led_command([3] * 6, 0)
+        self.board.set_fan_speed_command(60, 0)
+        self.board.send_led_command([8] * 6, 0)
+        self.board.drain()
+        self.assertEqual(self.board.sent, [])
+        app._reconcile_inventory(app.boards, {"SERIAL1"})
+        self.board.drain()
+        self.assertEqual(self.board.sent, ["SETALL 8 8 8 8 8 8", "FAN_SET 60"])
+        app._reconcile_inventory(app.boards, set())
+        self.board.drain()
+        self.assertFalse(self.board.present)
+        app._reconcile_inventory(app.boards, {"SERIAL1"})
+        self.board.drain()
+        self.assertEqual(self.board.sent, ["SETALL 8 8 8 8 8 8", "FAN_SET 60"] * 2)
+
+    def test_off_released_before_first_connection_leaves_unconfigured_board_alone(self):
+        app = gui.LEDControlGUI.__new__(gui.LEDControlGUI)
+        app.boards = [self.board]
+        app.chamber_settings = {}
+        self.board.present = False
+        app.master_on = False
+        app.restore_light_outputs()
+        app.master_on = True
+        app.restore_light_outputs()
+        self.board.present = True
+        self.assertFalse(self.board.needs_sync())
+
     def test_requests_waiting_in_the_queue_collapse_to_the_newest(self):
         for v in (1, 2, 3):
             self.board.send_led_command([v] * 6, 0)
@@ -281,6 +364,81 @@ class DesiredState(unittest.TestCase):
         self.assertEqual(self.board.sent[1:], ["SETALL 5 5 5 5 5 5", "FAN_SET 40"])
         self.assertEqual((self.board.confirmed_fan, self.board.fan_speed), (40, 40))
         self.assertFalse(self.board.needs_sync())
+
+
+class SchedulerRestart(unittest.TestCase):
+    def test_restart_recalculates_even_when_window_matches_pre_stop_cache(self):
+        from datetime import datetime
+        from unittest.mock import Mock, patch
+        app = gui.LEDControlGUI.__new__(gui.LEDControlGUI)
+        board = OfflineBoard()
+        app.boards = [board]
+        settings = gui.default_chamber_settings()
+        settings["intensity"]["RED"] = 50
+        settings["schedule"]["RED"].update(enabled=True, on_time="08:00", off_time="20:00")
+        app.chamber_settings = {7: settings}
+        app.master_on = True
+        app.last_schedule_state = {}
+        app.scheduler_running = False
+        app.adaptive_check_timer = None
+        app.root = Mock()
+        app.scheduler_button_var = Mock()
+        app.gui_queue = board.gui_queue
+        app.cmd_messages = gui.CMD_MESSAGES
+        app.save_settings = Mock()
+        app.set_status = Mock()
+        with patch.object(gui, "datetime") as clock:
+            clock.now.return_value = datetime(2026, 1, 1, 12)
+            app.start_scheduler()
+            board.drain()
+            app.toggle_scheduler()
+            clock.now.return_value = datetime(2026, 1, 1, 21)
+            app.apply_settings_to_multiple_boards([0])
+            board.drain()
+            self.assertEqual(board.confirmed_leds, (0,) * 6)
+            clock.now.return_value = datetime(2026, 1, 2, 12)
+            app.start_scheduler()
+            board.drain()
+            self.assertEqual(board.confirmed_leds, (0, 0, 2047, 0, 0, 0))
+            app.schedule_check()
+            board.drain()
+            self.assertEqual(len(board.sent), 3)
+
+
+class ImportSettings(unittest.TestCase):
+    def test_legacy_export_leaves_missing_switches_unchanged(self):
+        cfg = gui.default_chamber_settings()
+        cfg["fan"] = {"enabled": False, "speed": 65}
+        loaded = gui.parse_import_document({"chamber_1": cfg}, {1, 2})
+        self.assertEqual(loaded["fan"], cfg["fan"])
+        self.assertIsNone(loaded["master_on"])
+        self.assertIsNone(loaded["scheduler_running"])
+        self.assertEqual(set(loaded["chambers"]), {1})
+
+    def test_inconsistent_or_invalid_fan_settings_are_rejected(self):
+        cfg = gui.default_chamber_settings()
+        cfg["fan"] = {"enabled": True, "speed": 65}
+        for other in ({"enabled": False, "speed": 65}, {"enabled": True, "speed": 101},
+                      {"enabled": 1, "speed": 65}, None):
+            with self.assertRaises(ValueError):
+                gui.parse_import_document({"chamber_1": cfg, "fan": other}, {1})
+
+    def test_invalid_chambers_cannot_be_silently_remapped_or_skipped(self):
+        cfg = gui.default_chamber_settings()
+        for key in ("chamber_2", "chamber_1backup", "chamber_01", "chamber_1000"):
+            with self.assertRaises(ValueError):
+                gui.parse_import_document({"chamber_1": cfg, key: cfg}, {1, 1000})
+        cfg["schedule"]["RED"]["on_time"] = "8:00"
+        with self.assertRaises(ValueError):
+            gui.parse_import_document({"chamber_1": cfg}, {1})
+
+    def test_global_only_snapshot_is_valid(self):
+        doc = gui.build_settings_document({}, False, True, {"enabled": False, "speed": 60})
+        settings = gui.parse_import_document(doc, {1})
+        self.assertEqual(settings["chambers"], {})
+        self.assertFalse(settings["master_on"])
+        self.assertTrue(settings["scheduler_running"])
+        self.assertEqual(settings["fan"], doc["fan"])
 
 
 class SettingsFile(unittest.TestCase):
