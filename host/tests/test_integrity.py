@@ -670,5 +670,35 @@ class ReleasingAllLightsOff(unittest.TestCase):
         self.assertTrue(app.master_on)
 
 
+
+class SmallerCorrections(unittest.TestCase):
+    def test_turn_fans_on_leaves_a_typed_speed_in_the_box(self):
+        rig = Rig(self); board = rig.board(1)
+        app = rig.app([board], {1: chamber()})
+        app.fan_targets = lambda: [(0, board)]
+        app.set_fan_state("off", 60)
+        app.fan_speed_var.set("45")
+        app.toggle_all_fans(); rig.pump(app)
+        self.assertEqual(rig.lines(), ["FAN_SET 60"])
+        self.assertEqual(app.fan_speed_var.get(), "45")
+        self.assertTrue(any("unapplied 45%" in m for m in app.status_messages), app.status_messages)
+
+    def test_legacy_report_refuses_an_invalid_current_file(self):
+        import subprocess, sys, tempfile
+        tool = os.path.join(gui.PROJECT_ROOT, "tools", "legacy_report.py")
+        bad = {"format": 1, "master_on": True, "scheduler_running": False,
+               "chamber_1": {"intensity": {"RED": 500}, "schedule": {}}}
+        good = gui.build_settings_document({1: chamber({"RED": 40})}, True, False, None)
+        with tempfile.TemporaryDirectory() as d:
+            mapping = os.path.join(d, "map.txt")
+            with open(mapping, "w") as f: f.write("1:ABC\n")
+            for doc, code in ((bad, 1), (good, 0)):
+                path = os.path.join(d, "s.json")
+                with open(path, "w") as f: json.dump(doc, f)
+                done = subprocess.run([sys.executable, "-B", tool, path, "--mapping", mapping],
+                                      capture_output=True, text=True)
+                self.assertEqual(done.returncode, code, done.stdout + done.stderr)
+
+
 if __name__ == "__main__":
     unittest.main()

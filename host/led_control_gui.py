@@ -2000,6 +2000,8 @@ class LEDControlGUI:
     def toggle_all_fans(self):
         """Turn Fans ON uses the applied speed (never the unapplied speed box); OFF keeps it."""
         if not self.boards: messagebox.showwarning("No Boards", "No boards available."); return
+        typed = self.fan_speed_var.get().strip()
+        unapplied = typed and typed != ("" if self.fan_on_speed is None else str(self.fan_on_speed))
         if self.fan_mode == "on":
             self.set_fan_state("off", self.fan_on_speed)
             self.set_status("Turning fans OFF...")
@@ -2008,12 +2010,14 @@ class LEDControlGUI:
                 messagebox.showwarning("No fan speed", "No fan speed has been applied yet.\n\n"
                                        "Enter a speed and press Apply Fans.")
                 return
-            typed = self.fan_speed_var.get().strip()
             self.set_fan_state("on", self.fan_on_speed)
             msg = f"Turning fans ON at {self.fan_on_speed}%..."
-            if typed and typed != str(self.fan_on_speed):
+            if unapplied:
                 msg += f" The unapplied {typed}% was not used; press Apply Fans to use it."
             self.set_status(msg)
+        if unapplied:  # leave the operator's edit in the box (pending colour), as the message says
+            self.fan_speed_var.set(typed)
+            self.refresh_fan_entry_colour()
         log.info(f"Fans {'ON at ' + str(self.fan_on_speed) + '%' if self.fans_on else 'OFF'} (button)")
         self.restore_fan_outputs()
         self.save_settings()

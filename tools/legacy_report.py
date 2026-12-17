@@ -55,10 +55,11 @@ def next_change(cfg, now_hhmm):
 def report(path, now_hhmm, mapped):
     with open(path, encoding="utf-8") as f:
         doc = gui.read_settings_text(f.read())
-    if gui.document_kind(doc) != "legacy":
-        print(f"{path} is not an old export: it is a current settings file. Import shows its contents.")
+    settings = gui.parse_import_document(doc, mapped)  # refuses (ValueError) what Import would refuse
+    if not settings["legacy"]:
+        print(f"{path} is not an old export: it is a current settings file, and Import would accept it "
+              f"(chambers {sorted(settings['chambers']) or 'none'}). Import shows its contents.")
         return 0
-    settings = gui.parse_import_document(doc, mapped)
     print(f"Old export: {path}")
     print(f"Evaluated at {now_hhmm}, as if All Lights were ON (the old export does not record it).")
     print("Intensities are what the old app showed on screen, which may include edits that were never applied.\n")
