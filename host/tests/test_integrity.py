@@ -533,5 +533,51 @@ class SavedSettingsAreReadOneWay(unittest.TestCase):
         self.assertEqual(len([a for a in app.alerts if "save" in a.lower()]), 1)
 
 
+
+class ApplyAllIsAllOrNothing(unittest.TestCase):
+    """Apply All checks every panel first. One invalid panel: nothing is committed,
+    saved or sent, and every problem is listed. A partly changed treatment is never
+    what was meant."""
+    def setUp(self):
+        self.rig = Rig(self)
+        self.boards = [self.rig.board(n) for n in (1, 2, 3)]
+        self.app = self.rig.app(self.boards, {n: chamber({"RED": 10}) for n in (1, 2, 3)})
+
+    def test_one_invalid_panel_changes_nothing_anywhere(self):
+        app, rig = self.app, self.rig
+        for i in range(3):
+            app.led_entries[i, "RED"].text = "60"
+        app.channel_time_entries[2, "RED", "on"].text = "2500"
+        app.channel_time_entries[1, "BLUE", "off"].text = "x"
+        app.apply_all_settings(); rig.pump(app)
+        self.assertEqual(rig.lines(), [])
+        self.assertIsNone(rig.saved())
+        self.assertEqual([app.chamber_settings[n]["intensity"]["RED"] for n in (1, 2, 3)], [10, 10, 10])
+        (kind, title, text), = [d for d in rig.dialogs if d[0] == "showerror"]
+        self.assertIn("Chamber 2", text); self.assertIn("Chamber 3", text); self.assertIn("Nothing", text)
+        self.assertIn("Nothing applied", app.status_messages[-1])
+
+    def test_all_valid_panels_are_applied_and_saved_once(self):
+        app, rig = self.app, self.rig
+        for i in range(3):
+            app.led_entries[i, "RED"].text = "60"
+        with patch.object(app, "save_settings", wraps=app.save_settings) as save:
+            app.apply_all_settings(); rig.pump(app)
+        self.assertEqual(save.call_count, 1)
+        for b in self.boards:
+            self.assertEqual(rig.lines(b), [setall(RED=60)])
+        self.assertEqual([rig.saved()[f"chamber_{n}"]["intensity"]["RED"] for n in (1, 2, 3)], [60, 60, 60])
+
+    def test_a_blank_panel_on_a_chamber_not_set_is_still_left_alone(self):
+        rig = self.rig
+        b4 = rig.board(4)
+        app = rig.app(self.boards + [b4], {n: chamber({"RED": 10}) for n in (1, 2, 3)})
+        app.led_entries[0, "RED"].text = "60"
+        app.apply_all_settings(); rig.pump(app)
+        self.assertEqual(rig.lines(b4), [])
+        self.assertNotIn(4, app.chamber_settings)
+        self.assertEqual(rig.lines(self.boards[0]), [setall(RED=60)])
+
+
 if __name__ == "__main__":
     unittest.main()

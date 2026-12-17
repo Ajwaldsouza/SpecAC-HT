@@ -1768,25 +1768,34 @@ class LEDControlGUI:
         return valid_hhmm(time_str_hhmm)
 
     def apply_all_settings(self):
-        """Apply All button: commit every chamber's screen values, then send them.
-        A chamber with an invalid entry keeps its previous settings and is reported.
-        A chamber that is not set and still blank on screen stays not set: nothing is
-        sent to it (unless All Lights OFF holds every chamber dark)."""
+        """Apply All button: check every chamber's screen values first; only if all of
+        them are valid, commit them all, save once and send. One invalid panel means
+        nothing is applied anywhere (a partly changed treatment is never what was
+        meant). A chamber that is not set and still blank on screen stays not set:
+        nothing is sent to it (unless All Lights OFF holds every chamber dark).
+        Boards are sent their values one after another, not at the same instant."""
         if not self.boards: messagebox.showwarning("No Boards", "No boards available."); return
-        problems, not_set = [], []
+        ready, problems, not_set = [], [], []
         for i, board in enumerate(self.boards):
-            outcome, message = self.commit_screen_to_settings(i)
-            if outcome == "ok": board.reset_readback_watch()
-            if outcome == "error": problems.append(message)
-            elif outcome == "not set": not_set.append(str(board.chamber_number or i + 1))
+            outcome, message, cfg = self.read_panel(i)
+            if outcome == "ok": ready.append((i, cfg))
+            elif outcome == "error": problems.append(message)
+            else: not_set.append(str(board.chamber_number or i + 1))
+        if problems:
+            log.warning("Apply All refused, nothing applied: " + "; ".join(problems))
+            self.set_status("Nothing applied: fix the chambers listed, then Apply All again.", True)
+            messagebox.showerror("Nothing applied",
+                                 "\n".join(problems) + "\n\nTimes must be four digits (HHMM). Nothing was "
+                                 "applied, saved or sent to any chamber.")
+            return
+        for i, cfg in ready:
+            self.commit_panel(i, cfg)
+            self.boards[i].reset_readback_watch()
         self.restore_light_outputs()
         self.save_settings()
         if not_set:
             log.info(f"Apply All left chambers {', '.join(not_set)} alone: not set")
             self.set_status(f"Applied. Not set, left alone: chambers {', '.join(not_set)}")
-        if problems:
-            messagebox.showerror("Some chambers not updated",
-                                 "\n".join(problems) + "\n\nTimes must be four digits (HHMM). These chambers keep their previous settings.")
 
     def apply_settings_to_multiple_boards(self, board_indices):
         """Send each board what its applied settings call for right now (schedules and
@@ -1821,6 +1830,20 @@ class LEDControlGUI:
         ("not set", text) for a chamber with no settings whose intensities are all
         blank (it stays not set), or ("error", text). On "not set" or "error" nothing
         is changed. A blank intensity is never read as 0."""
+        outcome, message, cfg = self.read_panel(board_idx)
+        if outcome == "ok":
+            self.commit_panel(board_idx, cfg)
+        return outcome, message
+
+    def commit_panel(self, board_idx, cfg):
+        self.chamber_settings[self.boards[board_idx].chamber_number] = cfg
+        for channel in LED_CHANNEL_NAMES:
+            self.refresh_edit_colours(board_idx, channel)
+        self.refresh_panel_title(board_idx)
+
+    def read_panel(self, board_idx):
+        """Check one panel without changing anything. Returns (outcome, message, settings)
+        with outcome "ok", "not set" or "error" as for commit_screen_to_settings."""
         chamber = self.boards[board_idx].chamber_number
         configured = chamber in self.chamber_settings
         intensity, schedule, problems, blank = {}, {}, [], []
@@ -1830,7 +1853,7 @@ class LEDControlGUI:
             off_entry = self.channel_time_entries.get((board_idx, channel, "off"))
             enabled_var = self.channel_schedule_vars.get((board_idx, channel))
             if not (entry and on_entry and off_entry and enabled_var):
-                return "error", f"Chamber {chamber}: its controls are not on screen"
+                return "error", f"Chamber {chamber}: its controls are not on screen", None
             text = entry.get().strip()
             if text == "":
                 blank.append(channel)
@@ -1848,16 +1871,12 @@ class LEDControlGUI:
                                  "enabled": bool(enabled_var.get())}
         if not configured and len(blank) == NUM_LED_CHANNELS:
             return "not set", (f"Chamber {chamber} has no values yet, so its board keeps its own. "
-                               "Enter all six intensities (0 for off), then Apply.")
+                               "Enter all six intensities (0 for off), then Apply."), None
         if blank:
             problems.append("no value for " + ", ".join(blank))
         if problems:
-            return "error", f"Chamber {chamber}: invalid " + ", ".join(problems)
-        self.chamber_settings[chamber] = {"intensity": intensity, "schedule": schedule}
-        for channel in LED_CHANNEL_NAMES:
-            self.refresh_edit_colours(board_idx, channel)
-        self.refresh_panel_title(board_idx)
-        return "ok", None
+            return "error", f"Chamber {chamber}: invalid " + ", ".join(problems), None
+        return "ok", None, {"intensity": intensity, "schedule": schedule}
 
     def channel_edits(self, board_idx, channel):
         """(intensity edited, schedule edited) for one channel: the screen differs from the
