@@ -8,8 +8,12 @@ Run from the repository root:
     python3 -m unittest discover host/tests
 """
 import unittest
+from unittest.mock import patch
 
-from firmware_rig import Rig, chamber, fan_readback, gui, ref_duty, setall
+import json
+import os
+
+from firmware_rig import Rig, Var, chamber, fan_readback, gui, ref_duty, setall
 
 
 class RigSelfTest(unittest.TestCase):
@@ -402,6 +406,131 @@ class StatusTellsTheTruth(unittest.TestCase):
         self.rig.fw(self.board).i2c_ok = True
         self.rig.inventory(self.app)
         self.assertGreen()
+
+
+
+class SavedSettingsAreReadOneWay(unittest.TestCase):
+    """Startup and Import apply the same content rules. At startup, if the app-wide
+    switches are missing or uncertain, nothing is loaded and nothing is sent. A file
+    that is not loaded as it is gets a timestamped copy first; if no copy can be made,
+    nothing is loaded and the app never saves over it."""
+    def setUp(self):
+        self.rig = Rig(self)
+        self.path = gui.SETTINGS_FILE
+
+    def doc(self, **changes):
+        cfg = chamber({"RED": 40}, {"RED": ("08:00", "20:00", True)})
+        d = {"format": 1, "master_on": False, "scheduler_running": True,
+             "fan": {"enabled": True, "speed": 40}, "chamber_1": dict(cfg, fan={"enabled": True, "speed": 40})}
+        for k, v in changes.items():
+            if v is None: d.pop(k, None)
+            else: d[k] = v
+        return d
+
+    def write(self, doc):
+        with open(self.path, "w") as f:
+            f.write(doc if isinstance(doc, str) else json.dumps(doc))
+
+    def startup(self, doc):
+        self.write(doc)
+        return gui.load_settings_file(self.path)
+
+    def backups(self):
+        return sorted(f for f in os.listdir(self.rig.tmp) if f.startswith("settings.json.bad-"))
+
+    def test_uncertain_app_wide_switches_load_nothing(self):
+        for changes in ({"master_on": None}, {"scheduler_running": None}, {"master_on": "false"},
+                        {"master_on ": False, "master_on": None}, {"master_onn": True, "master_on": None},
+                        {"lights": True}):
+            loaded, problem, writable = self.startup(self.doc(**changes))
+            self.assertIsNone(loaded, changes)
+            self.assertIn("Nothing was sent", problem, changes)
+
+    def test_startup_sends_nothing_when_the_switches_are_uncertain(self):
+        self.write(self.doc(master_on=None, **{"master_on ": False}))
+        board = self.rig.board(1)
+        app = self.rig.app([board])
+        app.master_button_var = Var(); app.resume_scheduler = False
+        problem = app.load_saved_settings()
+        app.resume_boards(); self.rig.pump(app)
+        self.assertEqual(self.rig.lines(), [])
+        self.assertTrue(problem)
+
+    def test_content_rules_are_the_same_at_startup_and_on_import(self):
+        short = chamber({"RED": 40}); short["intensity"]["IR"] = 5
+        late = chamber({"RED": 40}, {"RED": ("8:00", "20:00", True)})
+        nested_other = dict(chamber({"RED": 40}), fan={"enabled": True, "speed": 70})
+        for name, changes in (("8:00", {"chamber_1": late}), ("seventh channel", {"chamber_1": short}),
+                              ("nested fan differs", {"chamber_1": nested_other})):
+            doc = self.doc(**changes)
+            with self.assertRaises(ValueError, msg=name):
+                gui.parse_import_document(gui.read_settings_text(json.dumps(doc)), {1})
+            loaded, problem, writable = self.startup(doc)
+            self.assertTrue(problem, name)
+            if name == "nested fan differs":
+                self.assertIsNone(loaded["fan"])  # fans left as they are
+            else:
+                self.assertNotIn(1, loaded["chambers"], name)
+
+    def test_nested_fan_without_a_global_one_is_not_adopted(self):
+        doc = self.doc(fan=None)
+        with self.assertRaises(ValueError):
+            gui.parse_import_document(gui.read_settings_text(json.dumps(doc)), {1})
+        loaded, problem, writable = self.startup(doc)
+        self.assertIsNone(loaded["fan"]); self.assertIn("fan", problem)
+
+    def test_every_bad_file_is_kept(self):
+        self.startup("{broken one")
+        self.rig.clock[0] = gui.datetime(2026, 12, 17, 21, 5)
+        self.startup("{broken two")
+        self.startup("{broken three")  # same second as the one before
+        kept = [open(os.path.join(self.rig.tmp, f)).read() for f in self.backups()]
+        self.assertEqual(sorted(kept), ["{broken one", "{broken three", "{broken two"])
+
+    def test_only_the_newest_20_copies_are_kept(self):
+        for i in range(23):
+            self.rig.clock[0] = gui.datetime(2026, 12, 17, 10, i)
+            self.startup("{broken %d" % i)
+        kept = self.backups()
+        self.assertEqual(len(kept), 20)
+        self.assertEqual(open(os.path.join(self.rig.tmp, kept[0])).read(), "{broken 3")
+
+    def test_partial_file_is_copied_before_it_can_be_saved_over(self):
+        doc = self.doc(chamber_2={"intensity": {}})
+        loaded, problem, writable = self.startup(doc)
+        self.assertEqual(set(loaded["chambers"]), {1}); self.assertTrue(writable)
+        (copy,) = self.backups()
+        self.assertIn("chamber_2", json.load(open(os.path.join(self.rig.tmp, copy))))
+        self.assertIn(copy, problem)
+
+    def test_no_copy_means_nothing_loaded_and_nothing_saved(self):
+        doc = self.doc(chamber_2={"intensity": {}})
+        self.write(doc)
+        before = open(self.path, "rb").read()
+        board = self.rig.board(1)
+        app = self.rig.app([board])
+        app.master_button_var = Var()
+        with patch.object(gui.shutil, "copy2", side_effect=OSError("disk full")):
+            problem = app.load_saved_settings()
+        self.assertEqual(app.chamber_settings, {})
+        self.assertIn("could not be made", problem)
+        app.resume_boards(); self.rig.pump(app)
+        self.assertEqual(self.rig.lines(), [])
+        app.save_settings()
+        self.assertEqual(open(self.path, "rb").read(), before)
+        self.assertTrue(any("not save" in a for a in app.alerts))
+
+    def test_a_failed_save_raises_one_alert_until_saving_works_again(self):
+        app = self.rig.app([self.rig.board(1)])
+        with patch.object(gui, "save_settings_file", side_effect=OSError("read-only file system")):
+            for _ in range(3): app.save_settings()
+        self.assertEqual(len([a for a in app.alerts if "save" in a.lower()]), 1)
+        app.clear_alerts()
+        app.save_settings()
+        self.assertIn("saving works again", open(self.rig.tmp + "/app.log").read())
+        with patch.object(gui, "save_settings_file", side_effect=OSError("read-only file system")):
+            app.save_settings()
+        self.assertEqual(len([a for a in app.alerts if "save" in a.lower()]), 1)
 
 
 if __name__ == "__main__":

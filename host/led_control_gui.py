@@ -202,12 +202,10 @@ def default_chamber_settings():
                          for c in LED_CHANNEL_NAMES}}
 
 def valid_hhmm(value):
-    """True for a valid "HH:MM" time string."""
-    if not isinstance(value, str): return False
-    parts = value.split(':')
-    if len(parts) != 2: return False
-    try: h, m = int(parts[0]), int(parts[1]); return 0 <= h <= 23 and 0 <= m <= 59
-    except ValueError: return False
+    """True for a valid time written exactly "HH:MM" (two digits each: "8:00" is not)."""
+    if not isinstance(value, str) or not re.fullmatch(r"[0-9]{2}:[0-9]{2}", value): return False
+    h, m = int(value[:2]), int(value[3:])
+    return 0 <= h <= 23 and 0 <= m <= 59
 
 def time_in_window(check_hhmm, start_hhmm, end_hhmm):
     """True if check is in [start, end) ("HH:MM"). Windows may wrap past midnight;
@@ -262,6 +260,9 @@ def parse_chamber_settings(cfg):
     intensity, schedule = cfg.get("intensity"), cfg.get("schedule")
     if not isinstance(intensity, dict) or not isinstance(schedule, dict):
         raise ValueError("needs 'intensity' and 'schedule'")
+    for group, values in (("intensity", intensity), ("schedule", schedule)):
+        if set(values) != set(LED_CHANNEL_NAMES):
+            raise ValueError(f"needs {group} for exactly the six LED channels, not {sorted(values)}")
     out = {"intensity": {}, "schedule": {}}
     for channel in LED_CHANNEL_NAMES:
         out["intensity"][channel] = _check_percent(intensity.get(channel), f"{channel} intensity")
@@ -334,16 +335,27 @@ def document_kind(doc):
         return "legacy"
     raise ValueError("it is not a SpecAC-HT settings file")
 
-def parse_settings_document(doc):
-    """Read a settings document in the current format. Raises ValueError if it is
-    unusable as a whole (wrong format, invalid app-wide switches). Chambers with
-    invalid data, repeated or misspelt chamber keys, and an invalid fan setting are
-    left out and listed in 'problems' (the fan then counts as not set)."""
+def parse_settings_document(doc, startup=False):
+    """Read a settings document in the current format; the content rules are the same
+    for the saved file and for Import. Raises ValueError if it is unusable as a whole
+    (wrong format, invalid app-wide switches). Chambers with invalid data, repeated or
+    misspelt chamber keys, and fan problems are left out and listed in 'problems' (the
+    fan then counts as not set: fans are left as they are).
+    startup=True (the file the app saved itself): master_on and scheduler_running must
+    be there, and any top-level key that is not an app-wide setting or a chamber_ entry
+    (e.g. a misspelt "master_on ") makes the whole file uncertain: nothing is used."""
     if document_kind(doc) != "current":
         raise ValueError("it is an export from the previous version; use Import to load it")
     repeated = set(getattr(doc, "duplicates", ()))
     if repeated.intersection(SETTINGS_GLOBAL_KEYS):
         raise ValueError(f"app-wide settings appear more than once: {sorted(repeated.intersection(SETTINGS_GLOBAL_KEYS))}")
+    if startup:
+        missing = [k for k in ("master_on", "scheduler_running") if k not in doc]
+        if missing:
+            raise ValueError(f"the app-wide setting {', '.join(missing)} is missing")
+        unknown = [k for k in doc if k not in SETTINGS_GLOBAL_KEYS and not str(k).startswith("chamber_")]
+        if unknown:
+            raise ValueError(f"unknown app-wide entries {unknown!r}")
     master_on = doc.get("master_on", True)
     scheduler_running = doc.get("scheduler_running", False)
     if not isinstance(master_on, bool) or not isinstance(scheduler_running, bool):
@@ -355,6 +367,17 @@ def parse_settings_document(doc):
             fan = parse_fan_settings(doc["fan"])
         except ValueError as e:
             problems.append(f"fan: {e}; fans are left as they are")
+    fan_problem = None
+    for key, cfg in doc.items():
+        if isinstance(cfg, dict) and "fan" in cfg and parse_chamber_key(key) is not None:
+            try: local = parse_fan_settings(cfg["fan"])
+            except ValueError as e: fan_problem = f"{key} fan: {e}"; break
+            if "fan" not in doc: fan_problem = f"{key} has a fan setting but there is no app-wide one"; break
+            if fan is not None and local != fan:
+                fan_problem = f"{key} fan {local} differs from the app-wide fan {fan}"; break
+    if fan_problem:
+        fan = None
+        problems.append(f"fan: {fan_problem}; fans are left as they are")
     for key, cfg in doc.items():
         if key in SETTINGS_GLOBAL_KEYS: continue
         number = parse_chamber_key(key)
@@ -440,11 +463,6 @@ def parse_import_document(doc, mapped_chambers):
             raise ValueError(f"Unknown or unmapped chamber: {key}")
         if not isinstance(cfg, dict):
             raise ValueError(f"{key} must be a settings object")
-        if "fan" in cfg:
-            local = parse_fan_settings(cfg["fan"])
-            if fan is not None and local != fan:
-                raise ValueError("Conflicting fan settings. The app uses one speed for all fans.")
-            fan = local
         for group in ("intensity", "schedule"):
             values = cfg.get(group)
             if not isinstance(values, dict) or set(values) != set(LED_CHANNEL_NAMES):
@@ -498,27 +516,55 @@ def save_settings_file(path, doc):
         finally: os.close(fd)
     except OSError: pass
 
-def load_settings_file(path):
-    """Returns (settings or None, problem text or None). A missing file is normal
-    on first start. A file that cannot be used as a whole (unreadable, wrong format,
-    an export from the previous version) is copied to <path>.bad and None is
-    returned: the app starts with no instructions and sends nothing, so every board
-    keeps running its own saved values."""
-    if not os.path.exists(path): return None, None
+BAD_COPIES_KEPT = 20
+
+def keep_bad_copy(path):
+    """Copy a settings file the app will not use as it is to <path>.bad-YYYYmmdd-HHMMSS
+    (never over an earlier copy), keeping the newest BAD_COPIES_KEPT. Returns the copy's
+    path; raises OSError if no copy could be made."""
+    base = f"{path}.bad-{datetime.now().strftime('%Y%m%d-%H%M%S')}"
+    target, n = base, 1
+    while os.path.exists(target):
+        target, n = f"{base}-{n}", n + 1
+    shutil.copy2(path, target)
+    folder, name = os.path.split(path)
     try:
-        with open(path, encoding="utf-8") as f: loaded = parse_settings_document(read_settings_text(f.read()))
+        copies = sorted(f for f in os.listdir(folder or ".") if f.startswith(name + ".bad-"))
+        for old in copies[:-BAD_COPIES_KEPT]:
+            os.remove(os.path.join(folder, old))
+    except OSError as e:
+        log.warning(f"Could not remove old copies of bad settings: {e}")
+    return target
+
+def load_settings_file(path):
+    """Returns (settings or None, problem text or None, writable). A missing file is
+    normal on first start. A file that cannot be used as a whole (unreadable, wrong
+    format, uncertain app-wide switches, an export from the previous version) loads
+    nothing: the app sends nothing and every board keeps running its own saved values.
+    Before anything in it is dropped (the whole file, or some chambers), a timestamped
+    copy is made. If no copy can be made, nothing is loaded and writable is False: the
+    app must not save over the only copy."""
+    if not os.path.exists(path): return None, None, True
+    try:
+        with open(path, encoding="utf-8") as f:
+            loaded = parse_settings_document(read_settings_text(f.read()), startup=True)
+        what = None
     except (ValueError, OSError) as e:  # json.JSONDecodeError is a ValueError
-        try: shutil.copy2(path, path + ".bad")
-        except OSError: pass
-        return None, (f"Saved settings could not be read ({e}). Nothing was sent; boards keep their own "
-                      f"values and schedules are not running. A copy is in {path}.bad")
-    problem = None
-    if loaded["problems"]:
-        try: shutil.copy2(path, path + ".bad")
-        except OSError: pass
-        problem = ("Some saved settings were skipped (their boards are left as they are): " +
-                   "; ".join(loaded["problems"]) + f". A copy is in {path}.bad")
-    return loaded, problem
+        loaded, what = None, f"Saved settings could not be read ({e})"
+    if loaded is not None and not loaded["problems"]:
+        return loaded, None, True
+    if what is None:
+        what = ("Some saved settings are unusable (their boards are left as they are): " +
+                "; ".join(loaded["problems"]))
+    try:
+        copy = keep_bad_copy(path)
+    except OSError as e:
+        return None, (f"{what}, and a copy could not be made ({e}). Nothing was loaded or sent, "
+                      f"and the app will not save over {path}: copy or move it aside, then restart."), False
+    if loaded is None:
+        return None, (f"{what}. Nothing was sent; boards keep their own values and schedules are "
+                      f"not running. A copy is in {copy}"), True
+    return loaded, f"{what}. A copy is in {copy}", True
 # --- End Saved Settings File ---
 # --- End Chamber Settings Model ---
 
@@ -2196,7 +2242,7 @@ class LEDControlGUI:
     def load_saved_settings(self):
         """At startup: take over the saved settings (before the first scan).
         Returns a problem text for the status bar, or None."""
-        loaded, problem = load_settings_file(SETTINGS_FILE)
+        loaded, problem, self.settings_writable = load_settings_file(SETTINGS_FILE)
         if problem: log.error(problem)
         if loaded is None:
             if not problem: log.info(f"No saved settings yet ({SETTINGS_FILE}); boards are left as they are.")
@@ -2217,13 +2263,27 @@ class LEDControlGUI:
                                        self.fan_document())
 
     def save_settings(self):
-        """Write the applied settings after every applied change."""
+        """Write the applied settings after every applied change. A failure raises one
+        alert per run of failures (a restart would bring back older settings)."""
+        if not getattr(self, "settings_writable", True):
+            if not getattr(self, "save_failing", False):
+                self.save_failing = True
+                self.raise_alert(f"Settings are not saved: {SETTINGS_FILE} could not be read or copied, so the "
+                                 "app does not save over it. Move it aside and restart.")
+            return
         doc = self.settings_snapshot()
         try:
             save_settings_file(SETTINGS_FILE, doc)
         except (OSError, TypeError, ValueError) as e:
             log.error(f"Could not save settings to {SETTINGS_FILE}: {e}")
             self.set_status(f"Could not save settings: {e}", is_error=True)
+            if not getattr(self, "save_failing", False):
+                self.save_failing = True
+                self.raise_alert(f"Could not save settings ({e}). A restart now would use older settings.")
+            return
+        if getattr(self, "save_failing", False):
+            self.save_failing = False
+            log.info(f"Settings saved again: saving works again ({SETTINGS_FILE})")
 
     def resume_boards(self):
         """After a scan (startup or rescan): send each chamber what it should have.

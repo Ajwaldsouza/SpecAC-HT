@@ -869,11 +869,12 @@ def process_phase():
     try:
         noticed = poll(lambda: "Saved settings could not be read" in log_text()[log_start:], 20)
         time.sleep(10)  # scan, connect, and give it every chance to send something
-        bad = appmod.SETTINGS_FILE + ".bad"
-        check("14g a corrupt settings file: nothing is sent, the bad file is kept as .bad, the log says so",
-              noticed and total_commands() == before and os.path.exists(bad)
-              and open(bad, encoding="utf-8").read() == garbage,
-              f"noticed {noticed}; commands sent {total_commands() - before}; .bad exists {os.path.exists(bad)}")
+        folder, name = os.path.split(appmod.SETTINGS_FILE)
+        copies = [os.path.join(folder, f) for f in os.listdir(folder) if f.startswith(name + ".bad-")]
+        kept = any(open(c, encoding="utf-8").read() == garbage for c in copies)
+        check("14g a corrupt settings file: nothing is sent, a timestamped copy is kept, the log says so",
+              noticed and total_commands() == before and kept,
+              f"noticed {noticed}; commands sent {total_commands() - before}; copies {copies}")
     finally:
         kill_app(proc)
 
