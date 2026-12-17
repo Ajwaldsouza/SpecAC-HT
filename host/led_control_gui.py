@@ -1846,6 +1846,15 @@ class LEDControlGUI:
 
     def commit_panel(self, board_idx, cfg):
         self.chamber_settings[self.boards[board_idx].chamber_number] = cfg
+        # The value sent now already follows each schedule; record each window's state so
+        # the scheduler's next check sends only a real transition, not the same value again.
+        now = datetime.now()
+        for channel, sched in cfg["schedule"].items():
+            if sched["enabled"]:
+                active = time_in_window(now.strftime("%H:%M"), sched["on_time"], sched["off_time"])
+                self.last_schedule_state[(board_idx, channel)] = {"active": active, "last_check": now}
+            else:
+                self.last_schedule_state.pop((board_idx, channel), None)
         for channel in LED_CHANNEL_NAMES:
             self.refresh_edit_colours(board_idx, channel)
         self.refresh_panel_title(board_idx)

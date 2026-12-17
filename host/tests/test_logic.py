@@ -664,7 +664,7 @@ class UnconfiguredChambers(unittest.TestCase):
         app = gui.LEDControlGUI.__new__(gui.LEDControlGUI)
         app.boards = [self.set_board, self.new_board]
         app.chamber_settings = {7: gui.default_chamber_settings()}
-        app.master_on = True
+        app.master_on = True; app.last_schedule_state = {}
         app.cached_colors = gui.UI_COLORS
         app.board_frames = []
         app.save_settings = Mock(); app.set_status = Mock()

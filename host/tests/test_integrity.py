@@ -700,5 +700,25 @@ class SmallerCorrections(unittest.TestCase):
                 self.assertEqual(done.returncode, code, done.stdout + done.stderr)
 
 
+
+class SchedulerRunningDuringApply(unittest.TestCase):
+    """The migration starts the scheduler before Apply All. Apply sends each chamber one
+    value; the next schedule check must not send it again, only real transitions."""
+    def test_apply_then_schedule_check_sends_each_chamber_once(self):
+        rig = Rig(self)  # 21:00
+        board = rig.board(1)
+        app = rig.app([board])
+        app.scheduler_running = True
+        app.calculate_adaptive_interval = lambda diff: 1000
+        rig.type_panel(app, 0, {"RED": 40, "BLUE": 20}, times={"RED": ("2000", "0600"), "BLUE": ("0800", "2000")})
+        rig.click_en(app, 0, "RED"); rig.click_en(app, 0, "BLUE")
+        app.apply_all_settings(); rig.pump(app)
+        app._run_schedule_check(); rig.pump(app)
+        self.assertEqual(rig.lines(), [setall(RED=40)])
+        rig.clock[0] = gui.datetime(2026, 12, 18, 6, 0)  # RED's window ends
+        app._run_schedule_check(); rig.pump(app)
+        self.assertEqual(rig.lines(), [setall(RED=40), setall()])
+
+
 if __name__ == "__main__":
     unittest.main()
