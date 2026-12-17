@@ -2,3 +2,12 @@
 __pycache__/
 *.pyc
 .Rhistory
+# Local runtime data, logs and build output never belong in the repository
+*.log
+*.tar.gz
+*.sha256
+.venv/
+venv/
+.pytest_cache/
+.idea/
+.vscode/

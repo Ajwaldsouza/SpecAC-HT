@@ -1,771 +1,1109 @@
-# Deploying and Testing the New Version on the Pi
+# Deploying and commissioning SpecAC-HT v3.0-rc1 on the Raspberry Pi
 
-This guide moves the Raspberry Pi from the old version of SpecAC-HT (commit `ea6ef60` or earlier) to the new one, then tests it on the real chambers. Do it in order. Each step says:
-- what to do;
-- the command to run;
-- what you should see if it works;
-- what to do if it doesn't.
+This guide installs release candidate **v3.0-rc1** of the host software next to the existing installation (v2.0). It then tests the candidate in software, migrates the configuration and commissions it on the 16 chambers.
 
-**The rule throughout:** no chamber may get light, darkness, a spectrum or an airflow that nobody chose. The procedure is built so that:
-- a preflight check (C5) shows what the new app would send at its first start, before it starts;
-- nothing is sent to a board until you have checked what will be sent;
-- All Lights OFF and the scheduler, if the old app used them, are restored *before* any values are applied.
+**What this release is:**
+- It has been verified in software against simulated boards. See `docs/RELEASE_CHANGELOG.md`.
+- It is **not yet hardware-validated**. Part F is that validation.
+- The board firmware and the chamber mapping are unchanged from v2.0. **Do not reflash any board.**
 
-## What changed
+**Safety rules for the whole procedure:**
 
-| Change | What it means for you | Checked in |
-|---|---|---|
-| Settings kept apart from the screen | Typed values, times **and En ticks** only take effect when you press Apply or Apply All, which apply the whole panel at once. A panel with unapplied edits says "unapplied changes: press Apply" in its title. Blank is never read as 0 | G5, H1 |
-| Apply All is all or nothing | If any panel is invalid, nothing is applied, saved or sent anywhere; every problem is listed | G5 |
-| Chambers that were never set stay "not set" | Their boards keep running their own saved values; Apply All leaves them alone | F, G5 |
-| Old exports only fill the screen | Importing an export from the old version sends nothing, changes no switch and ignores its fan entries | E1, G4 |
-| One fan setting, never invented | Turn Fans ON uses the applied speed. 0 means off. Below 30% asks first. No hidden 50% default | G7, H6 |
-| Resend until confirmed, on the current connection | A board that was replugged, or reset and came back under a new port name, gets its values again. A retry never resends a value a newer one has replaced | H2, H3, H4 |
-| 30 s health check | Each board's fan duty and rpm are read every 30 s (read-only). A reset that changed the board's fan speed is found and its values are sent again (at most 3 times an hour per board, then an alert). A reset that leaves the fan speed as it was cannot be seen. A fan that does not turn raises an alert | H3, H5, H6 |
-| Honest status | Green only when the board confirmed its values on this connection and a health check in the last 70 s agreed. LED light itself is never measured, and the panel says so | G5, H2 |
-| LED and fan kept apart | A board whose LED driver fails (error reply) still gets its fan set and checked | H12 |
-| Strict settings files | The same rules at start and on Import. A misspelt, repeated or newer-version entry is refused, never read as something else. If the app-wide switches are uncertain, nothing is loaded or sent. Every file not used as it is gets a timestamped copy | D1 |
-| Alerts | Problems that need a person stay as a red line at the top of the window until clicked, once per problem | H6 |
-| Autosave, resume, start at boot | Settings survive closing, crashing and rebooting | H7, H8 |
+1. **Use empty chambers or a separate test rig for every test marked ⚠.** Those tests can change lighting, ventilation or schedule control in one chamber or across the whole installation. A dark period in one chamber does not isolate a test that affects all of them.
+2. **Never run two controllers at once.** The old app stays in charge until E1. After that, only the candidate runs.
+3. **Stop and investigate** any of these:
+   - a save warning or a clock warning;
+   - an unknown or duplicate USB identity;
+   - an unexpected `CMD` line in the log;
+   - a failed LED write;
+   - a fan that does not turn.
+
+   Record the chamber and the time, keep the logs, and check the real outputs before going on. Part H explains recovery.
+4. A serial acknowledgement shows that a board accepted a value. **Only a meter or your eyes confirm light, darkness or airflow.**
 
 **Time needed:**
-- about 2 hours with the chambers;
-- a 24-hour soak afterwards (Part J).
 
-**Where to type commands:** in a terminal window on the Pi's desktop. Most commands also work over SSH. Part D2, Part F and anything with the app window need the desktop.
+| Activity | Duration |
+|---|---|
+| Preparation and software tests (A–D) | about 1.5 h, mostly waiting for tests on the Pi |
+| Migration (E) | about 30 min, with an operator present |
+| Hardware commissioning (F) | half a day on empty chambers |
+| Soak (G) | 72 h |
 
-Throughout this guide, `~/SpecAC-HT` stands for the repository folder on the Pi. If yours is elsewhere, use your path. To find it:
+**Where to type commands:** in a terminal on the Pi desktop. Most commands also work over SSH. D2, D5, Part E and anything involving the app window need the desktop.
 
-```bash
-find ~ -maxdepth 4 -name led_control_gui.py
-```
+**Paths used in this guide:**
 
-The folder is the one that contains `host/`.
+| Path | What it is |
+|---|---|
+| `~/SpecAC-HT` | The existing (old) installation. If yours is elsewhere, find it with `find ~ -maxdepth 4 -name led_control_gui.py`. |
+| `~/SpecAC-HT-candidate` | The new release, cloned separately |
+| `~/Documents/SpecAC-HT/` | The data folder for settings and logs, shared by every version that writes one |
+
+A printable checklist for working at the Pi is in `docs/COMMISSIONING_CHECKLIST.md`.
 
 ---
 
-## Part A: Before you change anything (the old app stays in charge)
+## Part A. Preparation and backup (the old app stays in charge)
 
-Nothing in Part A touches the boards. The old app keeps running all the way to Part G.
+Nothing in Part A touches the boards.
 
 ### A1. Record what the old app shows
 
-The old export does **not** record everything, so write these down:
+Before you close anything, record:
 
-- [ ] **All Lights:** the label on that button. It reads **"All Lights ON"** while the old app is *holding every chamber dark*, and "All Lights OFF" in normal running.
-- [ ] **Scheduler:** the label on its button. "Stop Scheduler" means it is running.
-- [ ] **Fans:** whether the fans are turning, and the number in the fan speed box. That number is only a hint: the old app showed 50 after a restart and kept any typed value, applied or not. The new app shows each board's real fan reading (G2).
-- [ ] **Every chamber:** a phone photo of each page of the old app (Prev / Next). The photos are your record of what was on screen.
+- [ ] **All Lights button label.** "All Lights ON" means the old app is *holding every chamber dark*. "All Lights OFF" means normal running.
+- [ ] **Scheduler button label.** "Stop Scheduler" means the scheduler is running.
+- [ ] **Fans:** whether they are turning, and the number in the fan box. The box is only a hint: the old app showed 50 after a restart, and it kept typed values whether or not they were applied.
+- [ ] **Every chamber:** a phone photo of each page of the old app (Prev / Next).
+- [ ] **For each chamber, from the experiment protocol:** the six intensities, the On/Off times and En state of each channel, and the next transition. Store this with the photos. It is your rollback record.
 
-### A2. Export from the old app
+### A2. Export the current configuration
 
-- **Do:**
-  1. In the old app, press **Export** and save as `~/Documents/pre-upgrade-settings.json`.
-  2. Copy that file off the Pi (USB stick, or `scp` to your computer).
-- **Works if:** a popup says "Settings exported to ...", and this command lists the file with a size of several KB:
+1. In the old app, press **Export** and save as `~/Documents/pre-upgrade-settings.json`.
+2. Copy that file off the Pi (USB stick or `scp`).
 
-  ```bash
-  ls -l ~/Documents/pre-upgrade-settings.json
-  ```
+**Works if:** the app shows "Settings exported to …", and this lists a file of several KB:
 
-- **If not:** don't continue.
+```bash
+ls -l ~/Documents/pre-upgrade-settings.json
+```
 
-> **What an old export is and isn't:**
-> - Its intensities are what the old app had **on screen**, including values typed but never applied.
-> - If the old app had been restarted, they are **all 0**, whatever the chambers are really running.
-> - Its schedules are what the old scheduler used.
-> - Its per-chamber `fan` entries only record the last fan command of that session, so they are not reliable.
+> **What an old export does and does not contain:**
+> - **Intensities:** what was *on screen*, including values typed but never applied. After a restart of the old app they are all 0, whatever the chambers really run.
+> - **Schedules:** what the old scheduler used.
+> - **Per-chamber `fan` entries:** only the last fan command of that session. They are not reliable.
 >
-> Part E checks the export against reality before anything is sent.
+> Part E2 checks the export against reality before anything is sent.
 
-### A3. Record the version you are on now
-
-Needed to go back (Part K).
+### A3. Record the old installation, back it up and back up the autostart
 
 ```bash
 cd ~/SpecAC-HT
-git log -1 --format='%h %ad %s' --date=short
+git status --short            # local edits, if any
+git rev-parse HEAD            # write this down (expected for v2.0: ea6ef60...)
+git describe --tags --always  # for example v2.0
+backup=$(mktemp -d "$HOME/specac-before-XXXXXXXX")
+cp -Rp "$HOME/SpecAC-HT" "$backup/"
+cp -Rp "$HOME/.config/autostart" "$backup/autostart" 2>/dev/null
+cp -Rp "$HOME/Documents/SpecAC-HT" "$backup/data" 2>/dev/null
+crontab -l > "$backup/crontab.txt" 2>/dev/null
+printf 'Backup folder: %s\n' "$backup"
+ls -la "$backup"
 ```
 
-- **Works if:** it prints one line, for example `ea6ef60 2025-... ...`. Write the 7-character code down.
-- **If it says "not a git repository":** this folder isn't a git clone, so `git pull` can't work. Stop here.
+**Works if:** the backup lists a `SpecAC-HT` folder that contains `host/` and `microcontroller/microcontroller_serial.txt`. Write the backup path on your checklist. For a non-Git install, skip the three Git commands and record how the old app is started instead.
 
-### A4. Check the folder has no local edits and points at GitHub
-
-```bash
-git status --short
-git remote -v
-```
-
-- **Works if:**
-  - `git status --short` prints nothing (or only lines starting with `??`, which are untracked files and harmless);
-  - `git remote -v` shows `https://github.com/Ajwaldsouza/SpecAC-HT.git`.
-- **If `git status` lists files starting with `M`:** someone edited files on the Pi. Make a copy, then find out which files changed and why before pulling:
-
-  ```bash
-  cp -r ~/SpecAC-HT ~/SpecAC-HT-backup
-  ```
-
-  The mapping file `microcontroller/microcontroller_serial.txt` is the one most likely to have been edited.
-
-### A5. Check nothing else starts the app at boot
-
-Two copies would fight over the boards after a reboot.
+### A4. Make sure only one controller can start
 
 ```bash
+pgrep -af led_control_gui
 ls ~/.config/autostart/ 2>/dev/null
 crontab -l 2>/dev/null | grep -i led_control
 grep -rs led_control ~/.config/lxsession ~/.config/labwc ~/.config/wayfire.ini /etc/xdg/autostart
 ```
 
-- **Works if:** none of the commands print anything mentioning `led_control_gui`. An empty `autostart` folder is fine.
-- **If something is listed:** note it. It must be removed before Part H8.
+**Results:**
+- `pgrep` shows exactly the one old app that is running now.
+- Note anything else that starts `led_control_gui`.
+  - An existing `~/.config/autostart/specac-ht.desktop` will be **replaced** in F17. Your copy is in the A3 backup.
+  - Any other autostart (cron, another desktop entry) must be disabled before F17. Keep its original file for rollback.
+
+The candidate's launcher (`deploy/start_specac.sh`) refuses to start while any process with `host/led_control_gui.py` on its command line runs. That includes the old app if it was started the same way. The launcher does **not** guard a copy started from another path.
+
+### A5. Choose the time window
+
+Start Part E with an operator present and no scheduled transition due for at least 90 minutes. Recheck just before E1.
 
 ---
 
-## Part B: Get the new code (the old app keeps running)
+## Part B. Install the release from Git (alongside the old installation)
 
-Pulling replaces files on disk only. The old app already has its code loaded and carries on unchanged.
-
-### B1. Pull
+### B1. Clone the tagged release into a new folder
 
 ```bash
-cd ~/SpecAC-HT
-git pull
+cd "$HOME"
+test ! -e SpecAC-HT-candidate || echo "STOP: SpecAC-HT-candidate already exists. Choose another name or move it aside."
+git clone --branch v3.0-rc1 https://github.com/Ajwaldsouza/SpecAC-HT.git SpecAC-HT-candidate
 ```
 
-- **Works if:** it ends with a list of changed files and `Fast-forward`.
-- **If it says "Your local changes would be overwritten" or "CONFLICT":** stop. Don't try to fix it. The copy from A4 is your safety copy.
+Git reports `You are in 'detached HEAD' state`. That is expected for a tag.
 
-### B2. Confirm you are on the right version
+### B2. Verify that you have exactly the released commit
 
 ```bash
-git log -8 --format='%h %s'
-ls tools docs host/tests host/tests/fixtures
+cd ~/SpecAC-HT-candidate
+git describe --tags --exact-match           # must print: v3.0-rc1
+git rev-parse HEAD                          # write it down
+git ls-remote origin 'refs/tags/v3.0-rc1^{}' # must print the same hash
+git status --short                          # must print nothing
 ```
 
-- **Works if:**
-  - the list includes "Preflight before the first start; ask before releasing All Lights OFF" and "Apply All checks every panel first and applies all of them or none";
-  - `tools/` has `fake_board.py`, `regression.py`, `legacy_report.py` and `preflight.py`;
-  - `host/tests/fixtures/` has three `legacy_export_*.json` files.
+**Works if:**
+- `describe` prints `v3.0-rc1`;
+- the two hashes are identical, and match the commit hash published with the release;
+- `status` is empty.
 
----
+**If not:** delete the folder and clone again. Do not use a plain `git pull` in the old folder: that could leave you on a different revision.
 
-## Part C: System requirements
+**Alternative: verified archive.** If the Pi cannot reach GitHub:
+1. Copy `SpecAC-HT-v3.0-rc1.tar.gz` and its `.sha256` file to `~`.
+2. Run:
 
-### C1. Python packages
+   ```bash
+   cd ~ && sha256sum -c SpecAC-HT-v3.0-rc1.tar.gz.sha256 &&
+     test ! -e SpecAC-HT-candidate &&
+     tar -xzf SpecAC-HT-v3.0-rc1.tar.gz && ls SpecAC-HT-candidate
+   ```
+
+3. Continue only if the result says `OK`.
+
+The archive contains every tracked file of the tagged commit, under the folder name `SpecAC-HT-candidate/`, but without `.git`. Skip the Git commands in B2.
+
+### B3. Check the firmware and mapping without touching a board
+
+The firmware files and the mapping in the release must be identical to those in the old installation. They were flashed onto the boards from there.
+
+```bash
+cd ~/SpecAC-HT-candidate
+sha256sum microcontroller/main.py microcontroller/pca9685.py microcontroller/microcontroller_serial.txt
+diff -s ~/SpecAC-HT/microcontroller/main.py microcontroller/main.py
+diff -s ~/SpecAC-HT/microcontroller/pca9685.py microcontroller/pca9685.py
+diff -s ~/SpecAC-HT/microcontroller/microcontroller_serial.txt microcontroller/microcontroller_serial.txt
+```
+
+**Expected SHA-256 values (unchanged since v2.0):**
+
+```
+e89f8eb06fc632deb9d606ff5d7ca5b1224cf2d61f446ec72c8a220e75acee92  microcontroller/main.py
+5b4dfa9ad5ccf9e8871a422af0ee54c4e7ff008f0808a6639857ac7b80bdb5cb  microcontroller/pca9685.py
+6531d1b5a283cc2b8c73256df67b0629b1dcb831e90ea2e4cb1618a8971081e6  microcontroller/microcontroller_serial.txt
+```
+
+**What the results mean:**
+- **Works if:** each `diff -s` says the files are identical.
+- **If the mapping differs:** your Pi's mapping holds local changes. Keep the **verified** Pi mapping. Copy it over the candidate's file only after checking each chamber's physical label. Never overwrite the Pi mapping with the repository copy without that check.
+
+The running firmware is confirmed indirectly in D5 and E2, when each board answers `FAN_STATUS` with `FAN:<duty>:<pulses>`.
+
+Do **not** connect `mpremote`, Thonny or a REPL to a live board. That stops its program. To read a board's files, use a spare board on the bench only.
+
+### B4. Dependencies and serial-port permission
 
 ```bash
 sudo apt update
 sudo apt install python3-serial python3-tk
 python3 -c "import serial, tkinter, sys; print('python', sys.version.split()[0], 'pyserial', serial.VERSION, 'tk', tkinter.TkVersion)"
-```
-
-- **Works if:** the last command prints something like `python 3.11.2 pyserial 3.5 tk 8.6`.
-- **If you get `ModuleNotFoundError`:** the apt install failed. Read its error. Don't use `pip install`; bookworm blocks it.
-
-### C2. Serial-port permission (dialout group)
-
-```bash
 id -nG | tr ' ' '\n' | grep -x dialout
 ```
 
-- **Works if:** it prints `dialout`.
-- **If it prints nothing:** add yourself, then log out and back in before Part G. Do not reboot while the old app is in charge:
+**Works if:**
+- it prints something like `python 3.11.2 pyserial 3.5 tk 8.6`;
+- it then prints `dialout`.
 
-  ```bash
-  sudo usermod -aG dialout $USER
-  ```
+**Common failures:**
+- **`ModuleNotFoundError`:** the apt install failed. Read its error. Do not use `pip install`, which bookworm blocks.
+- **No `dialout`:** run `sudo usermod -aG dialout $USER`, then log out and back in before Part D. Do not reboot while the old app is in charge.
 
-### C3. Clock and time zone
+---
 
-Schedules follow the Pi's local clock.
+## Part C. Preflight checks (the old app is still in charge)
+
+### C1. Time, date, time zone and synchronisation
+
+Schedules follow the Pi's local wall clock.
 
 ```bash
 timedatectl
+timedatectl show -p NTPSynchronized --value
 ```
 
-- **Works if:**
-  - `Local time` matches a clock you trust (to within a minute);
-  - `Time zone` is your zone;
-  - `System clock synchronized: yes`.
-- **If the zone is wrong:** `sudo raspi-config nonint do_change_timezone <Zone>`, for example `America/Toronto`.
+**Works if:**
+- `Local time` agrees with a clock you trust, to within a minute;
+- `Time zone` is your zone;
+- the second command prints exactly `yes`.
 
-### C4. Chamber mapping file
+**If something is wrong:**
+- **Wrong zone:** `sudo raspi-config nonint do_change_timezone America/Toronto` (use your zone). Then restart any running controller, because a running app keeps the zone it started with.
+- **`no` with a working network:** run `timedatectl timesync-status` and check that `systemd-timesyncd` is active (`systemctl status systemd-timesyncd`). Unattended operation requires automatic synchronisation after every boot (G1).
+
+### C2. How the candidate behaves without verified time
+
+On the Pi (Linux), the candidate asks `timedatectl show -p NTPSynchronized --value` every 5 s until the answer is exactly `yes`.
+
+**Until then:**
+- **Withheld:** all six light values for every chamber with any schedule enabled. Those boards keep whatever they are running, which may be light past an OFF time.
+- **Still working:** unscheduled chambers, fans, monitoring and **All Lights OFF**.
+- **Alert:** `Clock unverified. Previous light may persist in chambers 3, 7, …`.
+- **Panels:** `Waiting for clock sync · light output unknown`.
+- **After 2 minutes:** the alert adds `Check time service or verify manually now`, and the log records `Clock unverified for two minutes. Operator verification required.`
+
+**Manual verification (supervised use only):**
+1. Compare the Pi's date, time and zone with an independent clock.
+2. If they are correct, press **Verify clock** and answer **Yes** in "Verify clock for this session". Answer **No** if you are unsure.
+3. The approval is refused if the clock moves during the dialog ("Clock moved during verification").
+4. The approval lasts until the app closes. The log records `Clock verified manually for this session by uid=… at …`.
+
+**What happens on verification:**
+- Verification, automatic or manual, sends each scheduled chamber's current window value once, even with the scheduler stopped.
+- After that, wall-clock corrections over 5 s re-evaluate schedules **only while the scheduler runs** (log: `Clock changed. Scheduler running=True`). With the scheduler stopped, the outputs stay as they are.
+- Automatic evaluations do not resend values a board has already confirmed.
+
+**Limitation:** a missed exposure is not recovered. An unattended Pi that boots without network keeps its scheduled chambers on their flash-restored outputs until someone verifies the clock. A Pi 3 has no battery-backed clock.
+
+### C3. USB identities and the mapping
+
+The candidate controls a board only if all of these hold:
+- its USB serial number appears exactly once in the mapping;
+- the serial number is unique on USB;
+- its device path is unique.
+
+**Other cases:**
+- **Unmapped boards** (temporary chamber number 1000 or more, "read-only") receive only the read-only `FAN_STATUS` check, never a command that changes an output. That includes All Lights OFF.
+- **Duplicates or missing serials:** every device involved is excluded. The alert reads `USB devices excluded. Duplicate USB identity or port: …` or `Missing or invalid USB serial on …`. The other boards keep working.
+- **An invalid or incomplete mapping file** makes **every** board read-only and raises an alert. Lines must be exactly `N:SERIAL` for chambers 1–16. Comments are allowed only on their own lines, starting with `#`. There must be no byte-order mark.
+
+### C4. Run preflight
+
+Preflight lists USB identities without opening any port. It reads the data folder without writing to it.
 
 ```bash
-grep -c ':' microcontroller/microcontroller_serial.txt
+cd ~/SpecAC-HT-candidate
+env | grep '^SPECAC_'          # must print nothing
+python3 tools/preflight.py
+echo "exit $?"
 ```
 
-- **Works if:** it prints `16` (one `number:serial` line per chamber).
-- **If it prints fewer:** a board with no line gets a temporary number of 1000 or more. It is not saved, gets no command that changes an output (it still gets the read-only health check), and its values in an old export are skipped. Add the missing lines first.
+| Exit | Meaning | What to do |
+|---|---|---|
+| `0` | All 16 USB serials match the mapping, there is no extra or ambiguous device, and there is no `settings.json` and no OFF marker | Continue. Still check the chamber labels physically: two swapped labels pass every software check |
+| `1` | The mapping or USB inventory is wrong: missing, extra, duplicate, serial-less or unmapped boards, or a bad mapping file. The output says which | Fix the cable, hub or mapping and run preflight again. Do not continue on exit 1 |
+| `2` | Saved state exists: a `settings.json` (preflight prints what the app would send), or the OFF marker `settings.json.lights-off` | Read the output. For an OFF marker, follow H6. For an obsolete settings file from an earlier trial, preserve it as shown below |
 
-### C5. Preflight: what would the new app send at its first start? (mandatory)
-
-The new app restores `~/Documents/SpecAC-HT/settings.json` at start and sends it to every chamber. On a first install that file must not exist; if an earlier test run or install left one behind, the new app would send its values the moment it starts. `preflight.py` opens no serial port and writes nothing, so it is safe while the old app runs.
+**Preserving an obsolete settings file:** use this only if no new app is running and there is no OFF marker.
 
 ```bash
-cd ~/SpecAC-HT
+data="$HOME/Documents/SpecAC-HT"
+keep=$(mktemp -d "$HOME/specac-settings-XXXXXXXX")
+test ! -e "$data/settings.json.lights-off" &&
+  cp -p "$data/settings.json" "$keep/copy.json" &&
+  cmp "$data/settings.json" "$keep/copy.json" &&
+  mv "$data/settings.json" "$keep/original.json" && echo "kept in $keep"
 python3 tools/preflight.py; echo "exit $?"
 ```
 
-- **Works if:** it ends with `No settings file (...)`, `A first start loads nothing and sends nothing`, and `exit 0`.
-- **If it ends with `exit 2`:** a settings file exists. It prints exactly what the app would send to each chamber at start. Unless every line is what the chambers should get now, move the file aside (keep it) and run the preflight again until it exits 0:
-
-  ```bash
-  mv ~/Documents/SpecAC-HT/settings.json ~/Documents/SpecAC-HT/settings.json.pre-migration-$(date +%Y%m%d)
-  python3 tools/preflight.py; echo "exit $?"
-  ```
-
-- **It also lists:**
-  - the mapped chambers whose boards are not on USB now, and boards on USB that are not in the mapping;
-  - copies of bad settings files (`settings.json.bad-...`) and the `imports/` folder from earlier runs.
-
-  Look at each before going on.
+A first migration requires exit 0. Routine restarts of a commissioned system use the saved state and do not need a clean folder.
 
 ---
 
-## Part D: Automatic tests (no real board is touched)
+## Part D. Software tests before touching live hardware
 
-Both tests use simulated boards and a temporary folder. They never open the USB ports or your real `~/Documents/SpecAC-HT`.
+Every test in this part uses simulated boards and temporary folders. None of them opens a USB port or writes to `~/Documents/SpecAC-HT`. Expected results are for **exactly v3.0-rc1**.
 
-### D1. Unit tests
+### D1. Syntax and imports (seconds)
 
 ```bash
-cd ~/SpecAC-HT
-python3 -m unittest discover host/tests
+cd ~/SpecAC-HT-candidate
+python3 -m py_compile host/led_control_gui.py tools/*.py host/tests/*.py && echo "compile OK"
+sh -n deploy/start_specac.sh && sh -n deploy/install_autostart.sh && echo "shell OK"
+ls -l deploy/*.sh    # both must show x permission (-rwxr-xr-x)
 ```
 
-- **Works if:** the last lines are `Ran 141 tests in ...s` and `OK`. A few lines of log text above them are normal.
-- **If it ends with `FAILED`:** keep the output and don't go on.
-
-### D2. Full regression run
-
-This runs the real app (window hidden) against 16 simulated boards plus one unmapped board. It:
-- presses buttons;
-- fakes the clock across schedule changes;
-- mutes, unplugs, reboots and stalls boards;
-- imports an export from the old version;
-- kills the app with `kill -9` and restarts it.
-
-It checks every command the boards receive. Run it on the Pi's desktop.
+### D2. Unit and integration tests (under a minute)
 
 ```bash
-python3 tools/regression.py --long 2>&1 | tee ~/regression-result.txt | grep -E "PASS|FAIL|checks passed"
+python3 -B -m unittest discover -s host/tests 2>&1 | tail -4
 ```
 
-It takes about 7 minutes on a Mac and maybe 15–20 minutes on the Pi 3. The `--long` part (checks `15a`–`15c`) runs at the real 30 s interval:
-- all 16 boards start unplugged and are plugged in together;
-- then a board resets by itself.
+**Works if:** the output ends with `Ran 187 tests in …s` and `OK`. A few log lines above that are normal.
 
-- **Works if:** every line starts with `PASS` and the last line is `62/62 checks passed.`
-- **If a line starts with `FAIL`:**
-  1. Run it once more. The Pi 3 is much slower than the computer this was built on, so a check that waits for something can time out.
-  2. If the same check fails again, keep `~/regression-result.txt` and don't go on.
-- **If it says `no display name`:** you ran it over SSH. Use a terminal on the Pi's desktop.
+**Establishes:** exact command histories against a model of the firmware, for:
+- pending edits and Apply / Apply All;
+- stale-command suppression and OFF priority;
+- OFF persistence, the marker and crash recovery;
+- clock gating and manual verification;
+- USB isolation;
+- settings validation and backups;
+- the fan readback rule and stall detection;
+- LED driver faults.
 
----
+### D3. Full GUI regression (15–25 minutes on a Pi 3; desktop needed)
 
-## Part E: Check the old export on paper (the old app is still in charge)
-
-### E1. Run the report
-
-`legacy_report.py` reads the export with the same rules as the new app's Import. It opens no port and writes nothing, so it is safe while the old app runs.
+This runs the real app window (hidden) against 16 simulated boards plus one unmapped board. It covers:
+- an unverified clock, then a verified one;
+- Apply and Apply All;
+- All Lights OFF;
+- unplugging, rebooting and stalling boards;
+- importing an old export;
+- `kill -9` and a restart;
+- 16 boards plugged in together, at the real 30 s interval.
 
 ```bash
-cd ~/SpecAC-HT
+python3 -B tools/regression.py --long 2>&1 | tee ~/regression-result.txt | grep -E "PASS|FAIL|checks passed"
+```
+
+**Results:**
+- **Works if:** every line starts with `PASS` and the last line is `65/65 checks passed.`
+- **If a line starts with `FAIL`:** run it once more, because a slow Pi can time out a waiting check. If the same check fails twice, keep `~/regression-result.txt` and stop.
+- **`no display name`:** you are on SSH. Use the desktop terminal.
+
+### D4. Fault-injection suite (20–40 minutes on a Pi 3)
+
+```bash
+python3 -B tools/mutation_check.py 2>&1 | tee ~/mutation-result.txt | tail -3
+```
+
+**What it does:** it reopens 51 protections one at a time, in a temporary copy. The checkout is never changed.
+
+**Works if:** the output ends with `51/51 detected`. Every line starts with `CAUGHT`, followed by the names of the tests that failed for that fault.
+
+**Establishes:** the D2 tests fail when any of these protections is removed. It does **not** establish complete coverage.
+
+### D5. Legacy export check (seconds)
+
+```bash
+python3 tools/legacy_report.py host/tests/fixtures/legacy_export_with_unmapped.json --time 12:00 | tail -6
 python3 tools/legacy_report.py ~/Documents/pre-upgrade-settings.json | tee ~/Documents/pre-upgrade-report.txt
+echo "exit $?"
 ```
 
-- **Works if:** it prints a block per chamber, then `Warnings:`, then `Earliest schedule change: ...`. Each block shows:
-  - each channel's intensity;
-  - its schedule window;
-  - whether that channel should be on *now* (assuming All Lights is on);
-  - the chamber's next schedule change.
-- **If it says `... is not an old export: it is a current settings file`:** you exported from a newer version; that file needs no report.
-- **If it says `Import would refuse this file: ...`:** the export is damaged or incomplete. Make a new export (A2). If that also fails, you will enter the values by hand in Part G4 from your photos (A1).
+**The fixture:** it prints a `Warnings:` section that names `chamber_1000` and the fan note.
 
-**Check every chamber** against three things:
-1. the experiment protocol;
-2. the A1 photos;
-3. the chamber itself: lights on or off as the report says, plus a light-meter spot check on at least 3 chambers.
+**Your export:** the output shows one block per chamber, then `Warnings:` and `Earliest schedule change: …`. The exit code is `0`.
 
-Write any correction on the printout.
-
-**Resolve every warning on paper:**
-
-| Warning | What to do |
+| Message | Meaning |
 |---|---|
-| `every intensity is 0 with no schedule in chambers ...` | Most likely the old app was restarted and showed zeros. Find each chamber's real values (protocol, photos, meter) and write them down. You type them in G4. |
-| `skipped chamber_1000...` | A board the old app could not map. Its values cannot be matched to a chamber. Find which chamber it was from the photos, and type its values in G4. |
-| `skipped chamber_N: chamber N is not in the mapping file` | Fix the mapping file (C4) or type the values in G4. |
-| `not in the export ...` | Those panels stay "not set" and their boards keep their own values. Decide whether that is what you want. |
-| Fan note | Fans are never changed by the import. You set them in G7 from your A1 notes. |
+| `Import would refuse this file: …` | Make a new export (A2). If that also fails, enter the values by hand in E5 |
+| `… is not an old export: it is a current settings file` | The file needs no report. **Do not import a current-format file in E4.** It applies immediately |
 
-### E2. Choose the time for Part G
+### D6. Simulator rehearsal (recommended, 15 minutes; desktop)
 
-Start Part G **at least 60 minutes before** the earliest schedule change in the report, or after it. Someone must be present for all of Part G. No schedule runs between G1 and G3, a few minutes; the boards hold their current values during that time. From G3 on, the scheduler runs, but only for chambers that have applied values.
+**What it covers:** it rehearses Part E against 16 simulated boards with your real export. The simulator always uses a verified clock. D3 is what checks the clock gate.
 
----
-
-## Part F: Rehearsal with simulated boards (recommended, about 15 minutes)
-
-This rehearses Part G with your real export, against 16 simulated boards. Nothing real is touched.
-
-> **Use exactly these commands.** `SPECAC_DATA_DIR=/tmp/specac-sim` keeps the rehearsal's settings away from `~/Documents/SpecAC-HT/`.
-
-**Terminal 1** (the simulator; keep it open):
+**Terminal 1** (keep it open):
 
 ```bash
-cd ~/SpecAC-HT
+cd ~/SpecAC-HT-candidate
 python3 tools/fake_board.py --chambers 1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16 --ports-file /tmp/specac_sim_ports.json
 ```
 
-It prints `Simulating 17 boards`. You type its control commands in this window; `status` shows what every simulated board is running.
+It prints `Simulating 17 boards`. Type `status` there to see what every simulated board is running.
 
-**Terminal 2** (the app, on simulated boards):
+**Terminal 2:**
 
 ```bash
-cd ~/SpecAC-HT
-SPECAC_SIM_PORTS=/tmp/specac_sim_ports.json SPECAC_DATA_DIR=/tmp/specac-sim python3 host/led_control_gui.py
+cd ~/SpecAC-HT-candidate
+simdir=$(mktemp -d) && SPECAC_SIM_PORTS=/tmp/specac_sim_ports.json SPECAC_DATA_DIR="$simdir" python3 host/led_control_gui.py
 ```
 
-| Try | What you should see |
+| Try | Expect |
 |---|---|
-| Wait 30 s after the scan | Every panel title ends in "(not set)" with blank boxes. Panels read `Not set: board keeps its own values · fan 0% 0 rpm at HH:MM`. The fan line reads "Fans: not set by this app". |
-| Press **All Lights OFF**, then **Start Scheduler** | Every board gets `SETALL 0 0 0 0 0 0` (OFF holds every chamber dark). Starting the scheduler sends nothing more. |
-| **Import** your `pre-upgrade-settings.json` | A "Load Old Export" question listing the chambers, any skipped entries and the fan note. Answer **Yes**: the panels fill in **blue** and their titles say "unapplied changes: press Apply". In Terminal 1, `status` shows every board unchanged. |
-| Tick and untick an **En** box | Only its colour changes; `status` shows nothing sent. |
-| Type `2500` in one On time, press **Apply All** | "Nothing applied", listing that chamber. `status`: no board changed. Put the time back. |
-| Press **Apply All** | Each chamber gets one `SETALL 0 0 0 0 0 0` (lights are held OFF). Panels go green `OK · LEDs sent HH:MM (not measured) · ...` after their next health check. |
-| Press **All Lights ON** | Each chamber gets its own values. If some chambers have no values, a question lists them first. Check two chambers against the report with `status`. |
-| Type `40` in the fan box, press **Apply Fans** | Every mapped board's fan goes to 40. Within 30 s the panels show `fan 40% ... rpm`. |
-| Type `20`, **Apply Fans** | A question about 30%. Press **Cancel**: nothing changes. |
-| `forget 2` then `reboot 2` in Terminal 1 | Board 2 comes back all off on a new port. Within about 30 s it gets its values back by itself. The log shows `now listed on ...: it was replugged or reset`. |
-| `stall 3` in Terminal 1 | Within about a minute, panel 3 turns orange `Fan reads 0 rpm at 40%: check fan or tach`, and a red alert line appears at the top. `unstall 3` clears the panel. Click the alert to dismiss it. |
-| `i2cfail 5` in Terminal 1, then **Apply** on chamber 5 | Panel 5 turns red `LED driver error since HH:MM: [Errno 5] EIO (fan still set and checked)`. `i2cok 5` and the next 30 s pass bring it back to green. |
-| `unplug 4` | Within 30 s panel 4 reads `Disconnected, checking every 30 s`. `replug 4` brings it back to green. |
+| Wait 30 s | 16 panels "(not set)", plus one "read-only" panel. Each reads `Not set: board keeps its own values · fan 0% 0 rpm at HH:MM` |
+| **All Lights OFF** | `SETALL 0 0 0 0 0 0` to the 16 mapped boards. The alert reads `OFF requested. 16/16 mapped boards acknowledged. Unmapped, excluded: … Verify darkness physically.` |
+| **Import** your export | "Load Old Export" lists the chambers. Answer **Yes**: the panels fill in blue with "unapplied changes", and `status` shows nothing changed |
+| Tick or untick an **En** | Only its colour changes. Nothing is sent |
+| Make one On time incomplete, then **Apply All** | "Nothing applied", naming that chamber. No board changes |
+| Fix it, then **Apply All** | One `SETALL 0 0 0 0 0 0` per chamber while OFF is held |
+| **All Lights ON** | Each chamber gets its own values. Chambers with no values are listed first |
+| Type `40`, then **Apply Fans** | Every mapped fan goes to 40. Panels show `fan 40% … rpm` |
+| `stall 3` in Terminal 1 | Within about a minute, panel 3 shows `Fan reads 0 rpm at 40%: check fan or tach`, and an alert appears. `unstall 3` clears it |
+| `i2cfail 5 4`, then **Apply** on chamber 5 | Panel 5 shows an LED error and `Spectrum unknown, check all channels`. The alert says `Spectrum may be partial`, and the fan stays controlled. `i2cok 5` gives a complete retry |
+| `unplug 4`, then `replug 4` | `Disconnected, checking every 30 s`, then back to green |
 
-To finish:
+**To finish:**
 1. Close the app.
 2. Type `quit` in Terminal 1.
-3. Remove the rehearsal folder: `rm -rf /tmp/specac-sim`
+
+### What Part D does not establish
+
+- Real USB enumeration and its timing.
+- `timedatectl` behaviour on this Pi.
+- The real firmware's replies.
+- Physical light, spectrum and airflow.
+- Tach wiring.
+- The PCA9685 after a power loss.
+- SD-card behaviour.
+- Pi 3 performance over days.
+
+Part F and the soak cover these.
 
 ---
 
-## Part G: The switch-over
+## Part E. Configuration migration (operator present throughout)
 
-Nothing is sent to any board until step G3 or G5. Read each step before doing it. You ran the preflight (C5) and it exited 0.
+Repeat C1 and C4 just before E1. Require a synchronised clock and preflight exit 0. Only read-only health checks may run before E3.
 
-### G1. Close the old app
+### E1. Close the old app
 
-- **Do:** close the old app's window. Answer **OK** to "Quit application?".
-- **Works if:** the chambers keep their current lights, and this prints nothing:
+1. Close its window and confirm the quit question.
+2. Run:
 
-  ```bash
-  pgrep -af led_control_gui
-  ```
+   ```bash
+   pgrep -af led_control_gui    # must print nothing
+   ```
 
-### G2. Start the new app
+The chambers keep their current outputs, because the boards hold them.
+
+### E2. Start the candidate
 
 ```bash
-cd ~/SpecAC-HT
+cd ~/SpecAC-HT-candidate
 python3 host/led_control_gui.py
 ```
 
-Leave this terminal open. Use a second terminal for the commands below.
+Leave this terminal open, and use a second one for checks.
 
-- **Works if:**
-  - the scan finishes with `Scan complete: Found 16 board(s).`;
-  - every panel title ends in **"(not set)"** and its boxes are blank;
-  - the fan line reads `Fans: not set by this app (each board keeps its own speed)`;
-  - **no chamber's lights or fan change.**
-- **Nothing was sent:**
+**Works if:**
+- the status bar shows `Scan complete: Found 16 board(s).`;
+- every panel title ends in "(not set)" with blank boxes;
+- the fan line reads `Fans: not set by this app (each board keeps its own speed)`;
+- no light or fan changes in any chamber.
 
-  ```bash
-  grep -c "CMD chamber" ~/Documents/SpecAC-HT/logs/specac.log
-  ```
-
-  It prints `0` (on a fresh Pi), or the same number as before you started. The 30 s health checks read the fans but are not `CMD` lines and write nothing.
-- **Until the first health check** each panel reads `Health check pending`. **Within about 30 s** it adds what its board reports, for example `Not set: board keeps its own values · fan 59% 1770 rpm at 10:02`.
-  - Check the fan figures against the **protocol** speed and your A1 notes. A board set to N% reports N% or N−1% (the firmware's arithmetic); 1% reads as 0%. The A1 fan box is only a hint: it may have held a value that was never applied.
-  - A chamber showing `0 rpm` while its fan should turn: note it, and check it in H6.
-- **If fewer than 16 boards are found:** check the hub's power and cables, run `ls /dev/ttyACM*` (expect 16 entries), and restart the app.
-- **If any chamber number is 1000 or above:** its serial number isn't in the mapping file (C4). Close the app, fix the file, start again.
-
-### G3. Restore the old app's switches first: All Lights OFF, then the scheduler
-
-Do this before any values are applied, so that a crash or power cut from here on restarts with the same switches the old app had.
-
-1. **Only if A1 says the button read "All Lights ON"** (the old app was holding every chamber dark):
-   - **Do:** press **All Lights OFF** (the button then reads "All Lights ON").
-   - **Works if:**
-     - nothing visibly changes, because the chambers were already dark;
-     - the log shows 16 `SETALL 0 0 0 0 0 0` lines, each `result=OK`:
-
-       ```bash
-       grep "CMD chamber" ~/Documents/SpecAC-HT/logs/specac.log | tail -16
-       ```
-
-2. **Only if A1 says the scheduler was running:**
-   - **Do:** press **Start Scheduler**.
-   - **Works if:** the button reads "Stop Scheduler", and **no new `CMD` line** appears: the scheduler only acts on chambers that have applied values, and none has yet.
-
-### G4. Load the export onto the screen
-
-- **Do:** press **Import** and choose `~/Documents/pre-upgrade-settings.json`.
-- **Works if:**
-  - a "Load Old Export" question lists the chambers it will fill, anything skipped, the all-zero chambers and the fan note, the same as the E1 report. Answer **Yes**;
-  - the panels fill with the export's values in **blue** (shown, not applied);
-  - the status bar says `Loaded ... for checking: press Apply or Apply All to send it (nothing sent yet).`;
-  - **no new `CMD` line** appears in the log, and no chamber changes;
-  - a copy is kept: `ls ~/Documents/SpecAC-HT/imports/`.
-- **Then:** type in the corrections from your E1 printout. For an all-zero chamber, type its real values; for a skipped one, type its values into the right chamber's panel. A chamber you leave blank stays "not set".
-- **En ticks are edits too.** Ticking or unticking En changes nothing until Apply: the box shows in blue and the panel title says "unapplied changes: press Apply". Nothing is sent when you click it.
-
-### G5. Check every panel, then Apply All
-
-- **Do:**
-  1. Page through all chambers. Compare each panel with your E1 printout: intensities, On/Off times, **En** ticks.
-  2. Press **Apply All**.
-- **Works if:**
-  - every filled panel turns from blue to black;
-  - its title loses "(not set)" and "unapplied changes";
-  - its status reads `Sending...`, then `Health check pending`, then, within about 30 s, green `OK · LEDs sent HH:MM (not measured) · fan N% R rpm at HH:MM`. "Not measured" is literal: the app knows the board accepted the values, not what light the chamber gives. Check that by eye and meter;
-  - blank panels stay "(not set)" and the status bar names them. Their chambers are untouched, except while All Lights OFF is held, which sends zeros to every chamber;
-  - if All Lights OFF is held (G3), every chamber stays dark: the log shows only `SETALL 0 0 0 0 0 0`;
-  - otherwise each chamber's lights match what the report said for *now*. Apply follows the schedule windows, as the old app did. The scheduler (if running) does not send them again.
-- **Check the log:**
-
-  ```bash
-  grep "CMD chamber" ~/Documents/SpecAC-HT/logs/specac.log | tail -20
-  ```
-
-  There is one `SETALL ... result=OK` per applied chamber.
-- **If a "Nothing applied" popup appears:** nothing was applied, saved or sent to **any** chamber. It lists every problem, for example "invalid ... no value for ..." (a box is blank: type the value, 0 for off) or a time that is not four digits. Fix them all and press **Apply All** again.
-- **Red status text:** `Not responding since ...` means that board did not answer; the app keeps retrying every 30 s. `LED driver error ...` means the board answered with an error from its LED driver; check its I2C cable and the LED supply.
-
-### G6. All Lights: release OFF only if the protocol needs light now
-
-If G3 held All Lights OFF only to mirror the old app, and the protocol says the chambers should be lit now:
-
-- **Do:** press **All Lights ON**.
-- If some chambers have no values in the app, a question lists them: they stay dark until you apply values. Answer **No** to keep All Lights OFF while you fix that.
-- **Works if:** each chamber with values gets them (one `SETALL` each in the log); the listed chambers stay dark.
-
-With the scheduler running, each channel with **En** ticked is shaded light green inside its window and light red outside it.
-
-### G7. Fans
-
-- **Do:** type the speed from the **experiment protocol** (checked against the G2 readouts: what the boards report is what they run) and press **Apply Fans**. Type 0 if the fans should be off.
-  - Below 30% the app asks first: **Yes** uses 30%, **No** keeps your value.
-  - Only keep a value below 30% if the protocol requires it, and see H6.
-- **Works if:**
-  - the fan line reads `Fans: ON at N%` (or `Fans: OFF`);
-  - within 30 s each panel shows N% or N−1% and a non-zero rpm. The rpm should not change if the speed matches what the boards were already running.
-
-### G8. The saved settings
+**Confirm that nothing was sent:**
 
 ```bash
-python3 -m json.tool ~/Documents/SpecAC-HT/settings.json | head -30
+grep -c "CMD chamber" ~/Documents/SpecAC-HT/logs/specac.log
+```
+
+The count is 0 on a fresh install, or unchanged from before.
+
+**Within about 30 s** each panel shows its board's own fan reading, for example `Not set: board keeps its own values · fan 59% 1770 rpm at 10:02`. This reply also confirms that the board runs the expected firmware protocol.
+
+**Fan readback:** a board set to N % reads back N % or N−1 %. 1 % reads as 0 %.
+
+**If any chamber number is 1000 or above, or a USB alert appears:** close the app and fix the mapping or cabling (C3, C4).
+
+### E3. Restore the old app's switches before applying any values
+
+This order makes a crash from here on restart with the old app's switches.
+
+1. **If A1 recorded "All Lights ON"** (the old app was holding the chambers dark): press **All Lights OFF**.
+   - **Expected:**
+     - the alert `OFF requested. 16/16 mapped boards acknowledged. Verify darkness physically.`;
+     - 16 `SETALL 0 0 0 0 0 0 … result=OK` lines in the log;
+     - nothing changes visibly.
+2. **If A1 recorded the scheduler running:** press **Start Scheduler**.
+   - **Expected:** the button reads "Stop Scheduler", and no new `CMD` line appears.
+
+### E4. Load the old export onto the screen
+
+Press **Import** and choose `~/Documents/pre-upgrade-settings.json`.
+
+**Expected:**
+- "Load Old Export" lists the same chambers, skipped entries and fan note as D5. Answer **Yes**.
+- The panels fill in **blue**, which means shown but not applied.
+- The status bar says `Loaded … for checking: press Apply or Apply All to send it (nothing sent yet).`
+- No new `CMD` line appears.
+- A copy is kept in `~/Documents/SpecAC-HT/imports/`.
+
+> **Legacy versus current settings:**
+> - A v2.0 export only fills the screen. It never changes All Lights, the scheduler or the fans, and it ignores per-chamber fan entries.
+> - A current-format file (with `"format": 1`) replaces the listed chambers and global switches **immediately** after you confirm.
+> - Blank boxes are never 0. A chamber left blank stays "not set" and its board keeps its own values. Type 0 to switch a channel off.
+
+### E5. Correct, review, then Apply All
+
+1. Type the corrections from the D5 printout. Real values go in all-zero chambers, and skipped chambers go into their correct panels. **En** ticks are edits too.
+2. Page through all chambers, comparing intensities, On/Off times and En with the protocol.
+3. Press **Apply All**.
+
+**Expected:**
+- **Panels:** the filled panels turn black, and "(not set)" and "unapplied changes" disappear from their titles.
+- **Log:** one `SETALL … result=OK` per applied chamber. While OFF is held, these are all `SETALL 0 0 0 0 0 0`. Otherwise they match the report's "now" column.
+- **Health checks:** after the next health check, `OK · LEDs sent HH:MM (not measured) · fan N% R rpm at HH:MM`.
+- **"Nothing applied":** nothing was applied, saved or sent anywhere. Fix every listed problem and press **Apply All** again.
+
+### E6. Release All Lights OFF only if the protocol needs light now
+
+Press **All Lights ON**.
+
+**If chambers without values are listed:**
+- Answer **No** to keep the chambers dark while you fix them.
+- Answering **Yes** releases them: those chambers stay dark until values are applied.
+
+**Expected:**
+- one `SETALL` per chamber with values;
+- the OFF alert disappears.
+
+Check each chamber with a meter.
+
+### E7. Fans
+
+Type the **protocol** speed and press **Apply Fans**. Type 0 if the fans should be off.
+- **Below 30 %:** the app asks first. **Yes** uses 30 %; **No** keeps your value (see F7).
+- **Expected:**
+  - `Fans: ON at N%`;
+  - within 30 s every panel shows N % or N−1 %, with non-zero rpm.
+
+### E8. Check the saved file and make a new backup
+
+```bash
+python3 -m json.tool ~/Documents/SpecAC-HT/settings.json | head -20
 grep -c '"chamber_' ~/Documents/SpecAC-HT/settings.json
 ```
 
-- **Works if:**
-  - `"format": 1`;
-  - `"master_on"` is `false` if G3 was done, else `true`;
-  - `"scheduler_running"` matches G3;
-  - `"fan"` matches G7;
-  - the count equals the number of chambers you applied (16 if all).
+**Works if:**
+- `"format": 1`;
+- `"master_on"` and `"scheduler_running"` match the screen, and `"fan"` matches E7;
+- the count equals the number of chambers you applied.
 
-### G9. Make a new-format backup
-
-- **Do:** press **Export** and save as `~/Documents/post-upgrade-settings.json`. Copy it off the Pi.
-
-This file is the new version's own format. Importing it later restores everything, including All Lights, the scheduler and the fans.
+**Then:** press **Export** and save as `~/Documents/post-upgrade-settings.json`. Copy it off the Pi. A current-format export restores everything, including the global switches.
 
 ---
 
-## Part H: Tests on the real hardware
+## Part F. Controlled hardware commissioning
 
-Each test says how much it disturbs a chamber. Use a chamber where that is acceptable: an empty one, or one in its lights-off period.
+**Before each test:**
+- Record the outputs and schedules.
+- Keep `tail -f ~/Documents/SpecAC-HT/logs/specac.log` open in a second terminal.
 
-Helpful while testing (in the second terminal):
+**After each test:** restore and check against the protocol.
 
-```bash
-tail -f ~/Documents/SpecAC-HT/logs/specac.log
-```
+**What the log lines look like:**
+- A command line looks like `CMD chamber=N serial=… port=/dev/ttyACMx sent='SETALL …' result=OK time=0.05s`.
+- `result=SUPERSEDED` means a newer request replaced the command before it was written, which is normal.
+- `result=FAILED` needs attention.
 
-### H1. Typed values only take effect when applied (no disturbance)
+**Scope labels:**
+- **[1 chamber]** affects one chamber.
+- **[ALL ⚠]** affects every chamber. It needs empty chambers or a test rig.
+- **[rig only]** needs a spare board and LED driver.
 
+### F1. Pending edits send nothing [no disturbance]
+
+- **Purpose:** an edit changes nothing until Apply.
+- **Start:** a configured chamber.
 - **Do:**
-  1. In any chamber, type a different number in one box. **Don't** press Apply.
-  2. Run `grep -c "CMD chamber" ~/Documents/SpecAC-HT/logs/specac.log`, wait 1 minute, run it again.
-- **Works if:** the number is blue, the light doesn't change, and the count is the same both times.
-- **Then:** type the original number back; it turns black.
+  1. Type a different value in one box, and tick or untick one En. Do not press Apply.
+  2. Run `grep -c "CMD chamber" ~/Documents/SpecAC-HT/logs/specac.log`, wait 1 minute, and run it again.
+- **Expect:**
+  - **Screen:** the value is blue and the title says "unapplied changes".
+  - **Log and chamber:** no `CMD` line, and no change in the chamber.
+- **Pass:** the count is unchanged and the meter reading is unchanged.
+- **Fail:** stop. Record the log lines.
+- **Restore:** type the original value back. It turns black.
 
-### H2. Unplug and replug a board (lights off for a minute in one chamber)
+### F2. All six LED channels and intensity, per chamber [1 chamber at a time, empty chamber]
 
+- **Purpose:** each channel reaches the correct physical LEDs at the commanded level.
+- **Start:** the scheduler is stopped or the chamber has no En ticks, the PAR or spectral meter is at a fixed position, and All Lights is released.
+- **Do:** for each channel in turn (UV, FAR_RED, RED, WHITE, GREEN, BLUE):
+  1. set that channel to 50 and the others to 0;
+  2. press **Apply**;
+  3. measure.
+
+  Then set all six to the protocol values and press **Apply**.
+- **Expect:**
+  - **Log:** one `SETALL` per Apply, with only that channel non-zero. 50 % is 2047.
+  - **Chamber:** only that LED colour is lit.
+  - **Panel:** green after the next check.
+- **Pass:**
+  - The correct colour lights each time and the others are dark.
+  - The final reading matches the protocol within your meter tolerance.
+- **Fail:** wrong colour means wiring or channel order (see `docs/HARDWARE.md`). Stop for that chamber.
+- **Restore:** apply the protocol values.
+- **Repeat:** for all 16 chambers. A shortened check (RED only, plus all six at the protocol level) is acceptable for chambers already proven by an earlier trial.
+
+### F3. Individual versus global controls [ALL ⚠ for the Apply All part]
+
+- **Purpose:** Apply affects one chamber. Apply All is all or nothing.
 - **Do:**
-  1. Unplug one chamber's board from the hub.
+  1. Change one value in chamber A and press **Apply**. Chamber B must not change.
+  2. Change values in two chambers, make one On time incomplete in a third, and press **Apply All**.
+  3. Fix the time and press **Apply All** again.
+- **Expect:**
+  - **Step 1:** one `SETALL` for A.
+  - **Step 2:** "Nothing applied" naming the third chamber, with no `CMD` and no saved change.
+  - **Step 3:** one `SETALL` for each changed chamber.
+- **Pass:** exactly those log lines, and meters unchanged in untouched chambers.
+- **Restore:** the protocol values.
+
+### F4. Emergency All Lights OFF and its report [ALL ⚠]
+
+- **Purpose:** OFF reaches every mapped board, is reported honestly, and survives a restart.
+- **Start:** all 16 chambers lit at known levels.
+- **Do:**
+  1. Press **All Lights OFF**.
+  2. Walk every chamber with a meter.
+  3. Close the app, start it again with `python3 host/led_control_gui.py`, and wait for the scan.
+  4. Press **All Lights ON**.
+- **Expect:**
+  - **Step 1:**
+    - alert `OFF requested. 16/16 mapped boards acknowledged. Verify darkness physically.`;
+    - 16 `SETALL 0 0 0 0 0 0 … result=OK`;
+    - `settings.json` shows `"master_on": false`;
+    - no `settings.json.lights-off` remains.
+  - **Step 3:**
+    - the button still reads "All Lights ON";
+    - 16 `SETALL 0 0 0 0 0 0`;
+    - every chamber is dark.
+  - **Step 4:** each chamber returns to its values. Chambers without values are listed first.
+- **Pass:**
+  - every chamber is dark by meter within 5 s of the press;
+  - the summary shows 16/16;
+  - the restart stays dark.
+- **Fail:** any chamber lit, or fewer than 16 acknowledgements. Record which. Check that chamber's cable, then repeat.
+- **Restore:** All Lights ON, then check the meters.
+
+### F5. OFF with a disconnected board [ALL ⚠]
+
+- **Purpose:** the report lists missing boards, and a board that returns is darkened.
+- **Do:**
+  1. Unplug chamber X's USB cable.
   2. Wait 40 s.
-  3. Plug it back in.
-  4. Wait up to 40 s.
-- **Works if:**
-  - the panel reads red `Disconnected, checking every 30 s` within 30 s, with **no popup**;
-  - within about 35 s of plugging back in, it gets its values, and after the next health check turns green `OK · ...`, without pressing Scan;
-  - the lights and fan return to their settings.
-- **Check the log:**
+  3. Press **All Lights OFF**.
+  4. Replug X and wait 40 s.
+- **Expect:**
+  - **Step 3:** `OFF requested. 15/16 mapped boards acknowledged. Disconnected: X.` Panel X reads `Disconnected, checking every 30 s`. **Chamber X stays lit**, because it is powered by its own supply.
+  - **Step 4:** within 35 s, the log shows `USB board detected`, then `SETALL 0 0 0 0 0 0 … result=OK` for X. The summary reaches 16/16.
+- **Pass:** the counts are as stated, and X is dark by meter after it returns.
+- **Restore:** All Lights ON.
+
+### F6. Unmapped and ambiguous devices [no output change on mapped chambers]
+
+- **Purpose:** an unknown board is reported and never commanded.
+- **Equipment:** a spare XIAO board running the same firmware, whose serial number is **not** in the mapping.
+- **Do:**
+  1. Plug the spare board into the hub.
+  2. Wait 40 s.
+  3. Press **All Lights OFF**, then **All Lights ON**.
+  4. Unplug the spare board.
+- **Expect:**
+  - an alert `USB devices excluded. Unmapped <serial> on /dev/ttyACMx, scan to display`;
+  - **during OFF**, the summary lists `Unmapped, excluded: <serial>`;
+  - no `CMD` line for that serial;
+  - after the board is unplugged, the alert clears within 30 s.
+- **Pass:** no command to the spare board, and the mapped chambers behave as in F4.
+- **Never test duplicate serial numbers** by cloning firmware IDs. The software isolation of duplicates is covered by D2.
+
+### F7. Fan speed, tachometer and stall detection [ALL ⚠ airflow]
+
+- **Purpose:** every fan follows its command, and every tach works.
+- **Do:**
+  1. With **Apply Fans**, set in turn 100, 50 and the protocol speed. Wait 60 s at each and read each panel.
+  2. Press **Turn Fans OFF**, wait 30 s, then **Turn Fans ON**.
+  3. Only if the protocol uses less than 30 %: apply that speed, answer **No** to keep it, then stop and restart the fans as in step 2. Watch each fan for 60 s.
+- **Expect:**
+  - Each panel reads N % or N−1 % with rpm above 0.
+  - OFF reads 0 % and 0 rpm, and the fan stops.
+  - A fan driven above 0 that reads 0 rpm twice gives the orange `Fan reads 0 rpm at N%: check fan or tach` and an alert.
+- **Pass:**
+  - every fan turns at every commanded speed except 0;
+  - every panel shows non-zero rpm;
+  - no stall alert.
+- **Fail:**
+  - **A fan that turns but reads 0 rpm:** its tach is not wired. Record the chamber, because stall detection cannot work there. This blocks unattended operation until fixed.
+  - **A fan that does not restart below 30 %:** raise the speed.
+- **Restore:** the protocol speed.
+
+### F8. Fan operation during an LED driver failure [rig only]
+
+- **Purpose:** an LED driver fault does not stop fan control.
+- **Do:** on the spare rig, configure values and a fan speed, then remove the LED driver's power or I²C connection. Then:
+  1. press **Apply**;
+  2. change the fan speed;
+  3. wait 60 s.
+- **Expect:**
+  - `LED driver error`, with the fan shown separately;
+  - `FAN_SET … result=OK`;
+  - health checks continue;
+  - the fan follows the new speed.
+- **Pass:** the fan follows the commands while the LED error is shown.
+- **Never** unplug a live I²C cable on an experimental chamber.
+
+### F9. USB disconnection, reconnection and quick reseat [1 chamber, about 1 minute]
+
+- **Purpose:** a board that is replugged or reset gets its values back without Scan.
+- **Do:**
+  1. Unplug a board for 40 s, then replug it.
+  2. Pull and reinsert its cable within 5 s.
+- **Expect:**
+  - **Step 1:**
+    - `Disconnected, checking every 30 s` within 30 s, with no popup;
+    - then `USB board detected`, `has not confirmed its settings; resending`, `SETALL` and `FAN_SET` with `result=OK`.
+  - **Step 2:** `now listed on /dev/ttyACMx: it was replugged or reset…` or `reconnected: its values will be sent again`, followed by the resend.
+- **Pass:**
+  - the values are restored within 35 s and confirmed by meter;
+  - the panel is green afterwards.
+  - Record whether the port name changed.
+- **Fail:** no resend within 2 minutes. Keep the log.
+
+### F10. Hub power cycle [ALL ⚠]
+
+- **Do:** switch the USB hub off for 10 s, then back on.
+- **Expect:** every panel shows `Disconnected`, then green within 70 s of power returning.
+- **Pass:**
+  - all 16 are green within 70 s;
+  - meters on at least 3 chambers match;
+  - every fan shows rpm.
+- **Restore:** nothing to restore, unless a chamber failed.
+
+### F11. Board reset and recovery [1 chamber]
+
+- **Do:** press the reset button of one XIAO board.
+- **Expect:**
+  - the board restores its flash values at boot;
+  - within 35 s the app logs a reconnect or a new port, and resends.
+- **Pass:**
+  - the panel is green within 70 s;
+  - the meter matches the applied values.
+- **Note:** a reset that brings back the same values on the same port can be invisible to the app. That case is harmless.
+
+### F12. Partial-spectrum failure and recovery [rig only]
+
+- **Purpose:** a failed write is flagged as a possibly partial spectrum and fully retried.
+- **Do:** on the spare rig:
+  1. interrupt the LED driver's power during an **Apply** that changes all six channels;
+  2. restore power;
+  3. wait 60 s.
+- **Expect:**
+  - **Alert:** `Chamber N: LED update failed. Spectrum may be partial. Verify all six channels after recovery.`
+  - **Panel:** `Spectrum unknown, check all channels`.
+  - **After recovery:** a complete `SETALL` with all six values.
+- **Pass:**
+  - all six channels are at their values by meter after the retry;
+  - the alert stays visible until it is dismissed.
+- **Note:** a PCA9685 that lost power may stay asleep until the board is reset (F18).
+
+### F13. Scheduled transitions and overnight windows [1 chamber, empty]
+
+- **Purpose:** transitions happen on the minute and wrapped windows work.
+- **Do:** at time T, on one channel of an empty chamber:
+  1. set On = T+5 min and Off = T+3 min. This is an overnight-style window that wraps past midnight.
+  2. tick **En** and press **Apply**;
+  3. press **Start Scheduler**.
+- **Expect:**
+  - **Step 2:** the channel is lit at once, because T is inside the wrapped window.
+  - **At T+3:** a `SETALL` with that channel at 0, stamped within that minute.
+  - **At T+5:** a `SETALL` with it lit again.
+  - **Shading:** light green inside the window, light red outside it.
+- **Pass:**
+  - both transitions happen within the minute;
+  - the meter agrees;
+  - there is no other `CMD` line.
+- **Then:** press **Stop Scheduler**, then **Start Scheduler**, inside the lit period. No `SETALL` is sent and the meter is unchanged.
+- **Restore:** the protocol schedule, then **Apply**.
+
+### F14. Delayed synchronisation, manual verification and clock steps [ALL ⚠, empty chambers]
+
+- **Purpose:** the clock gate and the clock-step rules on the real Pi.
+- **Do:**
+  1. Close the app.
+  2. Run `sudo timedatectl set-ntp false`.
+  3. Start the app with one scheduled chamber whose window is open now.
+     - **Expect:** `Clock unverified. Previous light may persist in chambers N.`, and `Waiting for clock sync` on that panel. Unscheduled chambers and fans work.
+  4. Wait 2 minutes.
+     - **Expect:** the alert escalates.
+  5. Press **Verify clock**.
+     - First answer **No**: nothing is sent.
+     - Then answer **Yes**: one `SETALL` for the scheduled chamber, and `Clock verified manually for this session` in the log.
+  6. With the scheduler **running**, run `sudo date -s "+2 minutes"` across a transition.
+     - **Expect:** `Clock changed. Scheduler running=True`, and exactly one `SETALL` for the affected chamber.
+  7. With the scheduler **stopped**, step the clock again.
+     - **Expect:** `Clock changed. Scheduler running=False`, and no `SETALL`.
+  8. Run `sudo timedatectl set-ntp true`, then restart the app.
+     - **Expect:** `Clock synchronised. Evaluating scheduled chambers.` with no manual step. The approval did not survive the restart.
+- **Pass:** every expectation above holds.
+- **Restore:**
+  - check `timedatectl` (synchronised: yes);
+  - check the scheduled chambers by meter;
+  - re-apply if needed.
+
+### F15. Cold boot without network [ALL ⚠, empty chambers]
+
+- **Do:**
+  1. Unplug the network.
+  2. Power-cycle the Pi with autostart installed (after F17).
+  3. Observe for 5 minutes.
+  4. Reconnect the network.
+- **Expect:**
+  - **Without network:** the clock alert and its escalation; no scheduled light command; boards keep their outputs; fans and OFF available.
+  - **Afterwards:** within a few minutes of the network returning, `Clock synchronised`, then one restore per scheduled chamber.
+- **Pass:** as stated, with the retained light recorded by meter.
+- **Record** how long synchronisation takes. If it never synchronises, unattended operation is **NO-GO** (G1).
+
+### F16. Application crash and restart [ALL, schedule control paused briefly]
+
+- **Do:**
 
   ```bash
-  grep -E "Chamber N |chamber=N " ~/Documents/SpecAC-HT/logs/specac.log | tail -10
+  pid=$(pgrep -f "^python3 host/led_control_gui[.]py$")
+  test "$(printf '%s\n' "$pid" | wc -l)" -eq 1 && test -n "$pid" && kill -9 "$pid"
+  sh ~/SpecAC-HT-candidate/deploy/start_specac.sh &
   ```
 
-  (Use the chamber's number for N.) You should see `USB board disconnected`, `USB board detected`, `has not confirmed its settings; resending`, then `SETALL` and `FAN_SET` lines with `result=OK`.
-- **Repeat with All Lights OFF held:** press **All Lights OFF**, unplug and replug the same board, and check with a meter that it stays dark after it returns. Then press **All Lights ON**.
+- **Expect:**
+  - no chamber changes;
+  - `Loaded saved settings`, `Sending saved settings to chambers […]`, and `Resuming the scheduler` if it was running;
+  - all panels green within 70 s.
+- **Pass:**
+  - `python3 -m json.tool ~/Documents/SpecAC-HT/settings.json > /dev/null && echo OK` prints OK;
+  - meters are unchanged.
 
-### H3. Quick reseat, under 5 seconds (one chamber, a few seconds)
+### F17. Pi reboot, autostart and the single-instance guard [ALL]
 
-This is the case the old version missed: a board that resets and comes back before the app notices it was gone.
-
-- **Do:** pull a board's USB cable and push it straight back in, within 5 seconds.
-- **Works if:**
-  - within about 35 s the log shows one of `now listed on /dev/ttyACM..: it was replugged or reset; its values will be sent again` or `reconnected: its values will be sent again`;
-  - this is followed by `SETALL` and `FAN_SET` lines for that chamber with `result=OK`;
-  - the panel ends green.
-- **Record** whether Linux gave the board a new `/dev/ttyACM` name. The `now listed on` line shows it.
-- **If no resend appears within 2 minutes:** this is a failure. Keep the log.
-
-### H4. Hub power cycle (all chambers, about a minute)
-
-- **Do:** switch the USB hub off for 10 s, then on.
-- **Works if:**
-  - every panel goes red `Disconnected, checking every 30 s`, then green within 70 s of power returning;
-  - every chamber's lights match their settings, checked by eye and with a meter on 3 chambers;
-  - every panel shows a fan figure with non-zero rpm (or the known tach exceptions from G2).
-
-### H5. The health check is quiet (no disturbance, 10 minutes)
-
-The 30 s check must never write to the boards' flash while nothing changes.
-
-- **Do:** note the count, wait 10 minutes without touching anything, count again:
-
-  ```bash
-  grep -c "CMD chamber" ~/Documents/SpecAC-HT/logs/specac.log
-  ```
-
-- **Works if:**
-  - the count is the same, unless a schedule change fell in those 10 minutes;
-  - the `at HH:MM` time of the fan reading in each green panel moves on every 30 s or so;
-  - the XIAO's blue status light blinks briefly every 30 s on each board. That blink is the check.
-- **If `CMD` lines keep appearing for one chamber:** look for `fan reads ...% but ...% was confirmed` in the log. The same reading again after one resend is reported, not resent; and a board gets at most 3 such resends an hour, then the alert "fan readback keeps changing by itself" and no more until you press Apply for it. Check its cable and power.
-
-### H6. Fans (all chambers' airflow, a few minutes)
-
-1. **From a stop at the protocol speed:**
-   - **Do:** press **Turn Fans OFF**, wait 30 s, then press **Turn Fans ON**.
-   - **Works if:** within about 60 s every panel shows the speed and a non-zero rpm.
-2. **Tach wiring:** a panel that stays orange `Fan reads 0 rpm at N%: check fan or tach`, with an alert at the top, means:
-   - the fan did not start; or
-   - its tach wire is not connected.
-
-   Look at the fan. If it turns, the tach is not wired: note the chamber, because stall detection cannot work there.
-3. **Below 30%** (only if the protocol uses a speed below 30%):
-   - **Do:**
-     1. Apply that speed and answer **No** to keep it.
-     2. **Turn Fans OFF**, wait 30 s, **Turn Fans ON**.
-     3. Watch each fan for 60 s.
-     4. Then unplug and replug one board at that speed.
-   - **Record** which fans do not start. A fan that does not start from a stop at that speed gives no airflow. Raise the speed, or plan the firmware kick-start (see "Limits" below).
-4. **Restore** the protocol speed with **Apply Fans**.
-
-### H7. Pi reboot and autostart
-
-1. **Install the autostart entry.** Close the app first (answer **OK** to "Quit application?"). Then, as your normal user (**not** with `sudo`):
-
-   ```bash
-   cd ~/SpecAC-HT
-   sh deploy/install_autostart.sh
-   ```
-
-   - **Works if:** it prints `Installed ...specac-ht.desktop ...`, a `Time zone:` line, and `Setup looks complete. Reboot to test ...`.
-   - **If it prints `MISSING:` lines:** fix each as it says (they match C1, C2 and C4), then run it again.
-
-2. **Desktop auto-login:** `sudo raspi-config` → **System Options → Boot / Auto Login → Desktop Autologin** → **Finish**. Check with `sudo raspi-config nonint get_autologin` (prints `0`).
-
-3. **Reboot:** `sudo reboot`, then wait 3 minutes.
-   - **Works if:**
-     - the desktop comes up without a login prompt;
-     - the SpecAC-HT window opens by itself;
-     - every panel goes green;
-     - the scheduler is in its saved state;
-     - lights and fans stay on their values throughout, because the boards keep them while the Pi reboots.
-   - Check:
+- **Do:**
+  1. Close the app.
+  2. Run:
 
      ```bash
-     tail -5 ~/Documents/SpecAC-HT/logs/startup.log
-     pgrep -af led_control_gui
-     grep -E "Loaded saved settings|Sending saved settings|Resuming the scheduler" ~/Documents/SpecAC-HT/logs/specac.log | tail -3
+     cd ~/SpecAC-HT-candidate && sh deploy/install_autostart.sh
      ```
 
-     You should see `Clock synchronised after Ns` (or a warning if there is no network), exactly one process, and the resume lines with the reboot's time.
+     **Expect:** `Installed …/specac-ht.desktop (starts …/SpecAC-HT-candidate/deploy/start_specac.sh)` and `Setup looks complete.`
 
-4. **A second copy is refused:** `sh ~/SpecAC-HT/deploy/start_specac.sh`. No second window opens, the last `startup.log` line is `SpecAC-HT is already running; not starting another copy.`, and `pgrep` still lists one process.
+  3. Enable desktop auto-login: `sudo raspi-config` → System Options → Boot / Auto Login → Desktop Autologin.
+  4. Run `sudo reboot` and wait 3 minutes.
+  5. Run `sh ~/SpecAC-HT-candidate/deploy/start_specac.sh`.
+- **Expect:**
+  - **After the reboot:**
+    - the window opens by itself;
+    - exactly one process (`pgrep -af led_control_gui`);
+    - `Clock synchronised` and the resume lines in `specac.log`;
+    - outputs unchanged throughout.
+  - **Step 5:** no second window. The last `~/Documents/SpecAC-HT/logs/startup.log` line reads `SpecAC-HT is already running; not starting another copy.`
+- **Pass:** as stated.
+- **Restore:** nothing to restore.
 
-### H8. Resume after a crash (no disturbance)
+### F18. Saved-settings recovery [ALL ⚠, empty chambers]
 
+- **Purpose:** a damaged settings file is preserved and never half-applied.
 - **Do:**
+  1. Close the app.
+  2. Run:
 
-  ```bash
-  pkill -9 -f host/led_control_gui.py
-  sh ~/SpecAC-HT/deploy/start_specac.sh &
-  ```
+     ```bash
+     cp -p ~/Documents/SpecAC-HT/settings.json ~/settings-good.json
+     printf '{"format": 1, "master_on": tru' > ~/Documents/SpecAC-HT/settings.json
+     ```
 
-- **Works if:**
-  - no chamber changes;
-  - after the scan every panel shows its values and goes green;
-  - this prints `settings file OK`:
+  3. Start the app.
+  4. Close it.
+  5. Run `cp -p ~/settings-good.json ~/Documents/SpecAC-HT/settings.json`, then start the app.
+- **Expect:**
+  - **Step 3:**
+    - an alert about the unreadable settings;
+    - a copy `settings.json.bad-YYYYmmdd-HHMMSS-seqN`;
+    - nothing loaded, and no `CMD` line;
+    - panels "(not set)".
+  - **Step 5:** normal resume.
+- **Pass:**
+  - no command was sent from the damaged file;
+  - the backup exists;
+  - after the restore, everything is as before.
 
-    ```bash
-    python3 -m json.tool ~/Documents/SpecAC-HT/settings.json > /dev/null && echo "settings file OK"
-    ```
+### F19. Storage failure and OFF marker recovery [ALL ⚠, empty chambers]
 
-### H9. A scheduled change on time, checked with a meter
+- **Purpose:** ordinary changes are refused when they cannot be saved, while OFF is never refused.
+- **Do:** with the app running:
+  1. Run `chmod a-w ~/Documents/SpecAC-HT`.
+  2. Change a value and press **Apply**.
+  3. Press **All Lights OFF**.
+  4. Run `chmod u+w ~/Documents/SpecAC-HT` and wait 40 s.
+  5. Press **All Lights ON**.
+- **Expect:**
+  - **Step 2:** `Could not save. Change refused…`. The value stays blue and no `CMD` line appears.
+  - **Step 3:**
+    - 16 `SETALL 0 0 0 0 0 0`;
+    - the alert `OFF requested. Could not save… No OFF marker! Restart could restore light.`;
+    - **do not restart now**.
+  - **Step 4:** within 30 s the OFF state is saved (`"master_on": false`) and the warning clears.
+  - **Step 5:** normal release.
+- **Pass:** as stated.
+- **Restore:** confirm `ls -ld ~/Documents/SpecAC-HT` shows write permission for you.
 
-- **Do:** a minute after the next scheduled On or Off time, check the chamber with a PAR meter and run:
+### F20. LED supply power cycle [1 chamber, only if the LED drivers have their own supply]
 
-  ```bash
-  grep "CMD chamber" ~/Documents/SpecAC-HT/logs/specac.log | tail -20
-  ```
+- **Do:** switch the LED supply off for 10 s, then on.
+- **Record:** whether the light returns.
+  - The PCA9685 can restart asleep. The app cannot detect or correct this.
+  - If the light does not return, press the board's reset button. The board then restores itself and the app resends.
+- **Consider** a UPS for the LED supply.
 
-- **Works if:** `SETALL ... result=OK` lines for that chamber are stamped at that minute, and the meter agrees.
-- **Also:** stop and start the scheduler *inside* a light period. Starting it recalculates every channel; the meter reading must not change.
+### F21. Status lights [no disturbance]
 
-### H10. LED supply power cycle (only if the LED drivers have their own supply)
-
-The PCA9685 may lose its settings when its power drops while the XIAO keeps running. It then starts in sleep mode with its oscillator stopped. **The app cannot detect this:** the firmware has no way to read the LED outputs back. **Nor can the app correct it:** Apply writes the LED values again, but the firmware only wakes the PCA9685 when the board itself starts.
-
-- **Do:** in a chamber where it is acceptable, switch the LED supply off for 10 s and on again.
-- **Record** whether the lights come back as they were. If not, press the board's reset button, or unplug and replug its USB cable: the board restarts, wakes the PCA9685 and restores its saved values, and the app then sends its own. Note it as a known limit, and consider a UPS for the LED supply.
-
-### H11. Status light and an unmapped board (no disturbance)
-
-- Check whether the XIAO boards' green status light and the blue blink every 30 s can reach the plants. Cover them if so.
-- An unmapped replacement board appears with a number of 1000 or more after a **Scan**. It gets no command that changes an output, only the read-only health check (its blue light blinks every 30 s), and its old chamber's panel says `Disconnected`. Add its serial to the mapping file and restart the app.
-
-### H12. LED driver failure on one board (one chamber's lights; spare or empty chamber only)
-
-- **Do:** with the app running, unplug the I2C cable between the XIAO and the PCA9685 on one board, then press that chamber's **Apply**.
-- **Works if:**
-  - the panel turns red `LED driver error since HH:MM: ... (fan still set and checked)` and the log has `result=FAILED (Board Error: ...)` for its `SETALL`;
-  - its fan keeps its speed, and its panel's fan reading keeps updating;
-  - every other chamber is unaffected.
-- **Then:** plug the cable back in and press the board's reset button (the PCA9685 may need waking, as in H10). Within about 30 s the panel turns green.
-
----
-
-## Part I: Go / no-go
-
-Deploy for unattended running only if **all** of these hold:
-
-- [ ] D1 and D2 pass on the Pi (the `--long` run included).
-- [ ] Every warning in the E1 report is resolved.
-- [ ] No chamber changed state during G1–G4, checked by eye on all 16 and with a meter on at least 3.
-- [ ] All 16 panels show the expected fan duty with rpm above 0, or a tach fault is noted for that chamber (H6).
-- [ ] H2 and H3 recover within 35 s; H4 recovers within 70 s.
-- [ ] All 16 panels are green within 70 s of the app starting (H7, H8).
-- [ ] H5 shows no `CMD` lines while nothing changes.
-- [ ] H7 reboot resumes the right outputs and the scheduler.
-- [ ] The 24-hour soak (Part J) passes. 72 hours is recommended before leaving it alone for long.
+Check in the dark whether the XIAO status LEDs, and the blue blink every 30 s during health checks, can reach the plants. Cover them if they can.
 
 ---
 
-## Part J: Soak (24 hours, 72 recommended)
+## Part G. Acceptance criteria and soak test
 
-At the end of each day:
+### G1. Go / no-go
+
+**Initial supervised hardware testing (Part F on empty chambers)** requires **all** of the following:
+
+- [ ] B2 shows the exact release.
+- [ ] B3: firmware and mapping identical, labels checked.
+- [ ] C1: the clock is synchronised, or a supervised manual verification has been done.
+- [ ] C4 exit 0.
+- [ ] D2 187/187 and D3 65/65 on the Pi.
+- [ ] D5: your export's report is reviewed.
+- [ ] An operator is present.
+
+**Live experimental operation (plants in the chambers, supervised)** requires **all** of the above, plus:
+
+- [ ] Every Part F test passed. F8 and F12 apply only if a rig exists; otherwise record them as not done.
+- [ ] No chamber changed state during E1–E4 (eye on all 16, meter on at least 3).
+- [ ] F4 shows 16/16 with physical darkness.
+- [ ] Every fan has verified rotation and a working tach (F7).
+- [ ] F9 recovers within 35 s, and F10 within 70 s.
+- [ ] F2 meter readings match the protocol in every chamber.
+- [ ] No unresolved alert.
+
+**Unattended operation** requires **all** of the above, plus:
+
+- [ ] F15: automatic time synchronisation after a cold boot, without manual approval, within a recorded time.
+- [ ] F17: reboot and autostart work, and a second copy is refused.
+- [ ] The 72-hour soak (G2) passes.
+- [ ] The residual risks in `docs/RELEASE_CHANGELOG.md` §6 are accepted in writing by the person responsible for the experiment.
+
+### G2. 72-hour soak
+
+**Start:** after Part F, with every warning resolved and the protocol treatment applied.
+
+**Before you start:**
+- Write the expected transitions per chamber (time, the six target levels, the fan) independently of the app.
+- Pick 3 reference chambers and a fixed meter position.
+
+**Each day:**
+
+| Observation | How | Accept |
+|---|---|---|
+| Lights at one ON and one OFF transition | Meter in the 3 reference chambers within 2 minutes of the transition, plus eyes on all 16 | Levels match the protocol within meter tolerance. No chamber lit outside its window |
+| Fans and airflow | Panels plus a hand or anemometer at 3 chambers | Every panel shows N or N−1 % with rpm above 0. No stall alert |
+| Unexpected commands | `grep "CMD chamber" …` (below), counted per minute | `CMD` lines only at scheduled transition minutes, or explained by a logged reconnect |
+| Errors and alerts | `grep -E "ALERT\|ERROR\|FAILED\|Clock changed\|Clock verified manually"` | None unexplained. No "keeps changing by itself" |
+| Communication | Count of reconnect and resend lines | 0, or a few with a known cause. Repeats on one chamber mean cable or hub trouble |
+| Time | `timedatectl show -p NTPSynchronized --value` | `yes` |
+| Host health | `top`, `ls -lh logs/` | Low CPU. `specac.log` grows well under 5 MB a day. No tracebacks in `startup.log` |
 
 ```bash
-grep -E "ALERT|ERROR|FAILED" ~/Documents/SpecAC-HT/logs/specac.log | tail -20
-grep "CMD chamber" ~/Documents/SpecAC-HT/logs/specac.log | grep "$(date +%Y-%m-%d)" | awk '{print $2}' | cut -c1-5 | sort | uniq -c | head -40
-grep -E "reconnected|now listed on|was confirmed" ~/Documents/SpecAC-HT/logs/specac.log | grep "$(date +%Y-%m-%d)" | wc -l
-grep -iE "Traceback|main thread is not in main loop" ~/Documents/SpecAC-HT/logs/startup.log | tail
-ls -lh ~/Documents/SpecAC-HT/logs/
-top -b -n 1 | grep -i python
+L=~/Documents/SpecAC-HT/logs
+grep -E "ALERT|ERROR|FAILED|Clock changed|Clock verified manually" $L/specac.log* | tail -40
+grep "CMD chamber" $L/specac.log | grep "$(date +%Y-%m-%d)" | awk '{print $2}' | cut -c1-5 | sort | uniq -c
+grep -E "reconnected|now listed on|has not confirmed|was confirmed" $L/specac.log | grep -c "$(date +%Y-%m-%d)"
+grep -iE "Traceback|main thread is not in main loop" $L/startup.log | tail
+timedatectl show -p NTPSynchronized --value
+ls -lh $L; top -b -n 1 | grep -i python
 ```
 
-- **Works if:**
-  - no `ALERT`, `ERROR` or `FAILED` lines, other than those from your tests in Part H. In particular no "keeps changing by itself" alert;
-  - `CMD` lines appear only at the scheduled change times. The second command counts them per minute; check the minutes against your schedules;
-  - the third command prints `0`, or only a few from your own tests. Each reconnect or detected reset resends that board's values, which is a write to its flash. Lines that keep coming for one chamber point to a loose cable or a failing board;
-  - no tracebacks;
-  - `specac.log` grows by well under 5 MB a day (it rotates at 5 MB, keeping 5 old files);
-  - the app uses little CPU in `top`.
-- **If one chamber keeps showing `FAILED` or `Not responding`:** check its cable and the hub port.
+**Restart the 72 h** after any of the following:
+- an unexplained command or transition;
+- a missed or late transition;
+- a meter reading outside tolerance;
+- a stall, partial-spectrum, storage, clock or USB-identity alert;
+- a crash;
+- a change to code, mapping, cabling or configuration other than routine checks.
 
 ---
 
-## Part K: Going back to the old version (only if needed)
+## Part H. Troubleshooting and rollback
 
-The old version ignores `settings.json` and the other new files. The boards keep their values throughout.
-
-1. Close the app and remove the autostart entry:
-
-   ```bash
-   pkill -f host/led_control_gui.py
-   rm ~/.config/autostart/specac-ht.desktop
-   ```
-
-2. Switch to the old code, using the code from A3:
-
-   ```bash
-   cd ~/SpecAC-HT
-   git switch --detach <code from A3>
-   ```
-
-3. Start the old version as you used to. The boards still hold their values. Use the old app's Import only if needed, and check its screen before applying anything.
-
-Before trying the new version again, run the preflight (C5): the new version's `settings.json` from this attempt is still there, and it would be sent at the next start.
-
-To come back to the new version later:
+### H1. The app does not start
 
 ```bash
-git switch master
-sh deploy/install_autostart.sh
+tail -20 ~/Documents/SpecAC-HT/logs/startup.log
+cd ~/SpecAC-HT-candidate && python3 host/led_control_gui.py
 ```
+
+| Symptom | Cause and fix |
+|---|---|
+| `ModuleNotFoundError` | Missing packages. Redo B4 |
+| `no display name` | The app was started over SSH. Use the desktop |
+| `Permission denied: /dev/ttyACM…` | Not in `dialout`. See B4 |
+| `Cannot open …/startup.log. Check storage before commissioning.` | The launcher could not write its log, but it still starts the app. Fix the storage (H5) |
+| `SpecAC-HT is already running; not starting another copy.` | Another controller is running. Check with `pgrep -af led_control_gui` |
+
+### H2. Clock synchronisation fails
+
+- **Look:** run `timedatectl`, `timedatectl timesync-status` and `systemctl status systemd-timesyncd`. Check the network, DNS and the firewall (UDP 123).
+- **While you fix it:** scheduled chambers keep their last output. Use **Verify clock** only with an operator present and after checking against an independent clock.
+- **Unattended operation** is not acceptable until F15 passes.
+
+### H3. Invalid mapping, missing, duplicate or unmapped boards
+
+- **`Mapping invalid … read-only`:** fix `microcontroller/microcontroller_serial.txt`. It needs exactly `N:SERIAL` for chambers 1–16, unique serials, no byte-order mark and no inline comments. Restart the app and rerun preflight.
+- **`USB devices excluded. …`:** each excluded device is named.
+  - A missing serial, or a duplicate, means faulty hardware or firmware: replace the board.
+  - An unmapped board is a new or replaced board: check its label, update the mapping, rerun preflight and restart.
+- **`Disconnected, checking every 30 s`:** check the cable and the hub port, and that `ls /dev/ttyACM*` lists 16 entries.
+
+### H4. Corrupted settings
+
+The app copies the file to `settings.json.bad-…-seqN` and loads nothing it cannot trust. The alert explains what happened.
+1. Keep the copy.
+2. Compare it with your last export.
+3. Close the app.
+4. Restore a known-good file, or start with no file and import your last current-format export.
+5. Rerun preflight. Exit 2 is expected if a file is present: read what it would send.
+
+### H5. Failed settings writes
+
+| Alert | Meaning and action |
+|---|---|
+| `Could not save. Change refused…` | Nothing was applied or sent, and the edit stays pending. Free space (`df -h ~`), fix permissions or the SD card, then press Apply again |
+| `Settings replaced. Power-loss recovery uncertain. Check storage and save again.` | The file was replaced but the folder sync failed. Keep the Pi powered, repair the storage, then make any saved change (for example re-apply one chamber). The alert clears after a fully durable save |
+| `OFF save pending. Restart could restore light. Do not restart.` | Storage is slow or blocked. Darkness has been requested anyway. Every other change is refused until the save completes |
+
+### H6. A persistent OFF marker
+
+`~/Documents/SpecAC-HT/settings.json.lights-off` means an All Lights OFF whose save was not confirmed. At startup the app reports `Recovered All Lights OFF marker. Requesting OFF on mapped boards.` and holds every mapped chamber dark.
+
+- **Never delete the marker to pass preflight.**
+- With the app running and the storage writable, the app saves the OFF state and removes the marker within 30 s.
+- If the alert reads `Settings saved. OFF marker cleanup failed. Release blocked until cleared.`, fix the folder's permissions. The app retries every 30 s.
+- Release with **All Lights ON** only after the meter checks and the protocol allow it.
+
+### H7. Unresponsive boards, partial LED output and fan stalls
+
+| Panel | Action |
+|---|---|
+| `Not responding since …, retrying` | Check the USB cable and the hub. The app retries every 30 s |
+| `LED driver error` / `Spectrum unknown, check all channels` | Check the LED supply and the I²C wiring on that board. After recovery, measure all six channels. Treat the spectrum as unknown during the fault interval and record it |
+| `Fan reads 0 rpm at N%: check fan or tach` | Look at the fan. If it turns, the tach is not wired. If it does not, it has stalled: raise the speed or replace the fan |
+| `Fan readback keeps changing: automatic resends stopped` | The board keeps changing by itself: check its power and cable. Press **Apply** for that chamber to re-arm resends |
+
+### H8. Commissioning failed: return to the previous application
+
+1. Record the current outputs, the master switch, the fans, the scheduler and the next transitions. Keep the logs and both exports.
+2. Close the candidate. Confirm that `pgrep -af led_control_gui` prints nothing.
+3. Disable the candidate's autostart, keeping the file:
+
+   ```bash
+   mv ~/.config/autostart/specac-ht.desktop "$backup/specac-ht.desktop.candidate" 2>/dev/null
+   ```
+
+   Use the backup folder recorded in A3. If the old installation had its own autostart, restore it from `"$backup/autostart/"`.
+4. Start the old app from `~/SpecAC-HT` with its original command. Confirm with `git -C ~/SpecAC-HT rev-parse HEAD` that it is the revision recorded in A3.
+5. **The old app does not restart the experiment.** It starts with the scheduler stopped. The boards keep their outputs until something sends a command.
+   - Re-enter the six levels, windows, En, All Lights and fan from your A1 record.
+   - Old schedule controls can send immediately, so rehearse on an empty system first.
+6. Check the lights and fans by meter, and observe the next transition.
+7. The old app ignores `settings.json` and the OFF marker. **Leave them in place for a later attempt.** Preflight will report them (exit 2), and you then preserve them as in C4.
+
+Only one autostart entry may be active at a time.
 
 ---
 
-## Limits that remain after this upgrade
+## Remaining limits of this release
 
-**What the app guarantees** (checked by the automatic tests, D1 and D2):
-- a chamber's outputs only ever come from a complete applied panel, never from a single En click or a half-applied Apply All;
-- once a newer value is requested, an older one is not written again by a retry;
-- a confirmation counts only on the connection it was given on;
-- at start, uncertain app-wide switches load nothing and send nothing; a settings file is never overwritten before a copy is kept.
+- The host never measures light, spectrum or darkness. "OK" means the board acknowledged the values.
+- The 16 boards update at slightly different times. A command already being written cannot be recalled.
+- Unmapped, conflicting and serial-less devices are never commanded, including by All Lights OFF.
+- Without automatic time after a boot, scheduled chambers keep their last output until someone verifies the clock.
+- If storage accepts neither the OFF marker nor the settings, a restart can restore earlier light. The app warns you.
+- These events cannot be detected with the current firmware:
+  - a reset that restores older LED values with the same fan duty and the same port;
+  - a PCA9685-only reset;
+  - hidden flash-save errors.
+- A fan at 1 % reads 0 %. A stopped fan may not restart below 30 %.
+- Restart the app after a time-zone change.
 
-**What it cannot guarantee:**
-- a command already on the wire when a newer request arrives still arrives first (the newer one follows straight after);
-- the 16 boards are sent their values one after another, within about a second, not at the same instant.
-
-**Found and corrected:** a board that was unplugged or replugged, or came back under a new port name; a reset that changed the board's fan speed (its values are sent again, at most 3 times an hour); a board that stopped answering (resent every 30 s once it answers); an LED driver error reply (reported; the fan keeps working).
-
-**Found, not corrected (needs a person):**
-- a fan that does not turn (only if its tach is wired, H6);
-- a fan reading that stays wrong after one resend, or keeps changing;
-- an LED driver error (H12).
-
-**Not found at all with this firmware:**
-- the LED light itself. The firmware cannot read the outputs back. A PCA9685 that lost power (H10), a failed driver or LED, or a wrong light level is only found with a meter;
-- a board reset that restored older LED values while its fan speed stayed the same and its port name was reused;
-- a fan at 1% reset to off (both read 0%; only rpm differs);
-- flash save errors on a board, until that board resets.
-
-**Hardware facts still to confirm on the bench:** fan readback is N% or N−1% (worked out from the MicroPython source, not measured); what the fan does while a board boots, before its program sets the fan (not measured: the earlier statement that it runs at full speed is withdrawn); whether Linux gives a quickly reseated board a new port name (H3); tach wiring on all 16 (H6).
-
-**Other limits:**
-- **Fan start below 30%:** a fan that stopped may not start again. The app detects that (if the tach works) but cannot prevent it. A firmware kick-start would; it needs its own bench test and a reflash of all 16 boards.
-- **Board identity:** the app trusts the serial number Linux reports for each port. The protocol has no board ID.
-- **An old export** cannot say what the boards were really running; the E1 check and your notes are what makes the switch-over correct.
+**Hardware facts to confirm during Part F:**
+- fan readback N or N−1 (worked out from the MicroPython source);
+- the fan level while a board boots (not measured);
+- whether a quick reseat gives a new port name;
+- tach wiring on all 16 fans.
 
 ---
 
@@ -773,10 +1111,13 @@ sh deploy/install_autostart.sh
 
 | What | Where |
 |---|---|
-| Saved settings (written on every change) | `~/Documents/SpecAC-HT/settings.json` |
-| Copies of settings files the app did not use as they were (newest 20 kept) | `~/Documents/SpecAC-HT/settings.json.bad-YYYYmmdd-HHMMSS` |
-| Copies of every accepted import | `~/Documents/SpecAC-HT/imports/` |
-| App log, one line per command | `~/Documents/SpecAC-HT/logs/specac.log` (+ `.1` to `.5`) |
-| Start-up log (clock wait, launch errors) | `~/Documents/SpecAC-HT/logs/startup.log` |
+| Candidate release | `~/SpecAC-HT-candidate` (tag `v3.0-rc1`) |
+| Previous installation | `~/SpecAC-HT`, plus the A3 backup folder |
+| Saved settings | `~/Documents/SpecAC-HT/settings.json` |
+| Protective OFF marker (temporary) | `~/Documents/SpecAC-HT/settings.json.lights-off` |
+| Copies of rejected settings files (newest 20) | `~/Documents/SpecAC-HT/settings.json.bad-YYYYmmdd-HHMMSS-seqN` |
+| Copies of accepted imports | `~/Documents/SpecAC-HT/imports/` |
+| App log (one line per command; rotates at 5 MB, keeps 5) | `~/Documents/SpecAC-HT/logs/specac.log` |
+| Launcher log | `~/Documents/SpecAC-HT/logs/startup.log` |
 | Autostart entry | `~/.config/autostart/specac-ht.desktop` |
-| Pre-upgrade export, report and new backup | `~/Documents/pre-upgrade-settings.json`, `pre-upgrade-report.txt`, `post-upgrade-settings.json` |
+| Exports and report | `~/Documents/pre-upgrade-settings.json`, `pre-upgrade-report.txt`, `post-upgrade-settings.json` |

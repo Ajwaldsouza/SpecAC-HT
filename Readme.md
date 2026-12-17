@@ -10,7 +10,7 @@ When you apply a setting, the app converts each channel’s percentage to a duty
 
 The firmware saves the most recent LED and fan outputs on the board and restores them on boot. Closing the desktop app stops schedule changes and leaves the last outputs in effect.
 
-The app saves every setting you apply and picks up where it left off after a restart, a crash or a power cut: it shows the saved values, sends each chamber its settings and restarts the scheduler if it was running. A board that misses a command (unplugged, not answering) is retried every 30 seconds until it confirms. Every command and its result is logged. See [Where files are kept](#where-files-are-kept).
+**Current release: v3.0-rc1 (release candidate, hardware commissioning outstanding).** What changed and why: [docs/RELEASE_CHANGELOG.md](docs/RELEASE_CHANGELOG.md). Before the first hardware trial, follow [the deployment and commissioning guide](docs/DEPLOY_AND_TEST.md) and its [printable checklist](docs/COMMISSIONING_CHECKLIST.md). Use an empty installation for global fault tests. The app restores saved settings on startup, probes boards every 30 seconds and retries unconfirmed values. A hardware acknowledgement cannot establish the emitted spectrum.
 
 ### Features
 
@@ -52,11 +52,12 @@ The app saves every setting you apply and picks up where it left off after a res
 
 ### Host Software Setup (Raspberry Pi)
 
-1. Clone the repository
+1. Clone the release. To upgrade an existing installation, follow `docs/DEPLOY_AND_TEST.md` instead, which installs into a separate folder.
 
     ```sh
-    git clone https://github.com/Ajwaldsouza/SpecAC-HT.git
+    git clone --branch v3.0-rc1 https://github.com/Ajwaldsouza/SpecAC-HT.git
     cd SpecAC-HT
+    git describe --tags --exact-match   # v3.0-rc1
     ```
 
 2. Install the Python packages from Raspberry Pi OS. On bookworm, `pip install` into the system Python is blocked (PEP 668), so use `apt`:
@@ -92,7 +93,7 @@ The app saves every setting you apply and picks up where it left off after a res
     It writes `~/.config/autostart/specac-ht.desktop` and checks the steps above (packages, `dialout`, mapping file, auto-login). It changes nothing else.
 3. Reboot. The app should open by itself and resume.
 
-At boot, `deploy/start_specac.sh` waits up to 2 minutes for the clock to be synchronised over the network, then starts the app (and never starts a second copy). To stop starting at boot: `rm ~/.config/autostart/specac-ht.desktop`.
+At boot `deploy/start_specac.sh` starts the host. On Linux, fan control and monitoring can begin while scheduled chambers wait for clock verification. See [clock behaviour](#clock-time-zone-and-daylight-saving). To disable candidate autostart, move its desktop entry out of `~/.config/autostart/`.
 
 
 ## **Usage Guide**
@@ -102,14 +103,14 @@ At boot, `deploy/start_specac.sh` waits up to 2 minutes for the clock to be sync
 1. Start the LED Control GUI application
 2. The app scans at startup. Click "Scan" to repeat discovery
 3. The interface shows each mapped chamber, including a disconnected panel for any missing board. Every 30 seconds the app checks for returning boards by serial number. A board that missed startup receives its latest applied settings, including any All Lights OFF override, without a manual scan.
-4. A chamber the app has no values for shows blank boxes and "(not set)" in its title: its board keeps running what it saved itself, and the app sends it nothing (except while All Lights OFF holds every chamber dark).
+4. A chamber the app has no values for shows blank boxes and "(not set)" in its title: its board keeps running what it saved itself, and the app sends it nothing (except zeros while All Lights OFF holds every mapped chamber dark).
 
 ### Controlling LEDs
 
 1. For each chamber, adjust the intensity (0-100%) for each LED channel. A blank box is not 0: to switch a channel off, type 0. A chamber that is not set needs all six values before it can be applied
 2. Click "Apply" to send the settings to that chamber
 3. Use "Apply All" to update all chambers at once. It checks every panel first: if any panel is invalid, nothing is applied, saved or sent anywhere, and every problem is listed. Chambers that are not set and still blank are left alone, and the status bar names them
-4. Click "All Lights OFF" to hold every LED channel at zero, including during scheduled changes, rescans and restarts. Click "All Lights ON" to restore the applied settings and schedule windows. If some chambers have no values, the app lists them first: they stay dark until values are applied
+4. Click "All Lights OFF" to request darkness on every mapped chamber, including during schedules and restarts. The summary counts acknowledgements and lists unconfirmed, disconnected and unmapped devices. Check actual darkness. Unmapped boards stay read-only. The app defers further fan and probe retries for pending OFF. "All Lights ON" releases the override after a successful save. A chamber without applied values cannot recover its previous light setting automatically.
 5. A value, time or En tick you have changed but not applied shows in blue, and the panel title says "unapplied changes: press Apply". Nothing is sent until you click "Apply" or "Apply All", which apply the whole panel at once; the scheduler and "All Lights ON" always use the applied values
 6. Each chamber panel shows how its board is doing:
 
@@ -119,14 +120,15 @@ At boot, `deploy/start_specac.sh` waits up to 2 minutes for the clock to be sync
    | `Sending...` | Values on their way |
    | `Health check pending` / `Health check overdue (last at 14:01)` | No fan reading yet on this connection or for this fan value, or none in the last 70 s |
    | `Not responding since 14:05, retrying` (red) | The board does not answer; the app resends every 30 seconds |
-   | `LED driver error since 14:05: ... (fan still set and checked)` (red) | The board answered with an error from its LED driver (e.g. I2C). Its fan is still set and checked. Also `Fan error`, `Health check error` (an impossible reading) |
+   | `LED driver error` or `Spectrum unknown` (red) | A failed write may have updated only part of the spectrum. Verify all six channels after recovery. Check fan feedback separately. |
+   | `checking rotation` (amber) | The first zero-RPM reading with positive drive needs confirmation. A second consecutive reading triggers a stall or tach warning. |
    | `Disconnected, checking every 30 s` (red) | The board is on no USB port |
    | `Fan reads 0 rpm at 50%: check fan or tach` (orange) | The fan is driven but its tachometer reports nothing on two checks in a row: stalled, or the tach wire is not connected. Also raises an alert |
    | `Fan reads 10%, not the 50% sent: check board` (orange) | The reading stayed wrong after one resend. Also `Fan readback keeps changing: automatic resends stopped` after 3 resends in an hour |
    | `Not set: board keeps its own values` | The app has no values for this chamber |
 
 7. Every 30 seconds each present board gets a read-only check (`FAN_STATUS`, nothing written to flash), after any values it still needs. Unmapped boards get this check too, but no command that changes an output. If its fan reading differs from what it confirmed, or it reappears under a new port name, it has reset or been replugged, so its values are sent again. The same wrong reading after one resend raises an alert instead; and a board gets at most 3 such resends an hour, then an alert and no more until you press Apply for it. A reset that leaves the fan speed as it was cannot be seen this way
-8. Problems that need a person (unreadable saved settings, a stalled fan, a failed save) show as a red line at the top of the window until clicked, and are logged as `ALERT:`. Each is raised once per occurrence
+8. Click a warning to dismiss logged events. The OFF summary, clock, storage and USB conflict notices remain until resolved. A driver error after a communication failure raises a separate partial-spectrum warning. Verify all channels even if communication recovers.
 
 ### Scheduling
 
@@ -145,7 +147,7 @@ One fan setting covers every mapped chamber. Boards without a mapping entry get 
 
 ### Saving/Loading Settings
 
-1. Settings are saved automatically every time you apply something; there is nothing to do before closing or rescanning
+1. Normal changes must save successfully before they reach the boards. If saving fails, correct the problem and apply again. All Lights OFF remains available. A separate marker protects against an older configuration restoring light if the JSON write fails. If storage accepts neither write, a restart may restore the previous treatment. Follow Part K in the deployment guide.
 2. Use "Export" to save the applied settings for mapped chambers and the current global controls. Temporary IDs and pending edits are excluded.
 3. Use "Import" to select an export or `settings.json`. Review the listed chambers and global controls. "Yes" applies and saves them. "No" leaves the editor and the running settings unchanged.
 4. An import replaces only the listed chambers' LED settings. Master lights and scheduler changes affect the whole installation. A fan setting applies to every mapped fan. An omitted global control keeps its current value.
@@ -159,19 +161,24 @@ Everything the app writes is in `~/Documents/SpecAC-HT/`:
 
 | File | What it is |
 |---|---|
+| `settings.json.lights-off` | An outstanding protective OFF request. Do not discard it. |
 | `settings.json` | Applied settings, saved on every change and loaded at startup. Same layout as an export. |
-| `settings.json.bad-YYYYmmdd-HHMMSS` | A copy of a settings file the app did not use as it was, made before anything in it is dropped (the newest 20 are kept). A file that cannot be read, or whose All Lights or scheduler switch is missing or uncertain, loads nothing: the app sends nothing and shows an alert. A file with one bad chamber loads the others; that chamber stays not set. If no copy can be made, nothing is loaded and the app does not save over the file. |
+| `settings.json.bad-YYYYmmdd-HHMMSS-seqN` | A copy of a settings file the app did not use as it was, made before anything in it is dropped (the newest 20 are kept). A file that cannot be read, or whose All Lights or scheduler switch is missing or uncertain, loads nothing and raises an alert. A separate OFF marker still takes priority. A file with one bad chamber loads the others; that chamber stays not set. If no copy can be made, nothing is loaded and the app does not save over the file. |
 | `imports/` | A time-stamped copy of every accepted import. |
 | `logs/specac.log` | The app's log: every command sent, its result and timing, errors and retries. Rotates at 5 MB, keeping 5 old files. |
-| `logs/startup.log` | Boot messages from `deploy/start_specac.sh`: clock synchronisation, and any error before the app's own log starts. |
+| `logs/startup.log` | Boot messages from `deploy/start_specac.sh`: launch information and any error before the app's own log starts. |
+
+A pending OFF marker overrides saved lighting on restart. If cleanup fails, committed settings still apply and release is blocked. A directory sync warning means a visible change may be lost on power failure. Do not reboot on an unresolved storage warning. See [failed writes](docs/DEPLOY_AND_TEST.md#h5-failed-settings-writes) and [OFF markers](docs/DEPLOY_AND_TEST.md#h6-a-persistent-off-marker).
 
 On the very first start there is no `settings.json` (check with `python3 tools/preflight.py`, which reads the folder and prints what the app would send at start, without opening any port): every panel shows "(not set)" with blank boxes while the chambers keep running what they saved themselves. Import your last export, or enter values and click "Apply". Unmapped boards (temporary IDs 1000+) are not saved, because their numbers can change between scans. The upgrade from the previous version is described step by step in `docs/DEPLOY_AND_TEST.md`.
 
 ## **Clock, Time Zone and Daylight Saving**
 
-Schedules follow the Pi's local clock. The Raspberry Pi 3 has no battery-backed clock: at boot it starts from the time it last saved and is corrected over the network. The start script waits for that; without a network it starts after 2 minutes with a warning in `logs/startup.log`, and schedules correct themselves when the clock does.
+On Linux, the app withholds light commands for scheduled chambers until the first automatic clock verification or a supervised **Verify clock** confirmation. Boards may retain light. The warning lists affected chambers and escalates after two minutes. Manual verification is logged and expires on exit. Check the time zone independently. Verify automatic recovery before unattended use.
 
-On daylight-saving change days, windows stay on wall-clock time: `0800`–`2000` still switches at 08:00 and 20:00 local time, so that day's light period is one hour shorter or longer in real time. A window crossing 02:00–03:00 is affected the same way.
+Initial verification applies pending lighting once, even with the scheduler stopped. Later clock steps trigger automatic changes only while it runs. Automatic checks skip unchanged confirmed levels. Explicit actions and recovery can still resend. Manual-only chambers, fans and All Lights OFF remain available while waiting. See [clock behaviour](docs/DEPLOY_AND_TEST.md#c2-how-the-candidate-behaves-without-verified-time). Restart the app after changing the time zone.
+
+Schedules follow local wall time. In Toronto, an `0800`–`2000` light period stays 12 hours long through a daylight-saving change. An overnight window that spans the clock change can be one hour shorter or longer. Avoid placing transitions in skipped or repeated hours.
 
 ## **Project Structure**
 
@@ -183,18 +190,22 @@ specac-ht/
 │   └── microcontroller_serial.txt  # Chamber to serial number mapping
 ├── host/
 │   ├── led_control_gui.py     # GUI application for controlling the system
-│   └── tests/test_logic.py    # Unit tests (no hardware needed)
+│   └── tests/                 # Unit and integration tests against a firmware model (no hardware)
 ├── deploy/
-│   ├── start_specac.sh        # Waits for the clock, then starts the app
+│   ├── start_specac.sh        # Launches the host at desktop login
 │   ├── specac-ht.desktop      # Autostart entry template
 │   └── install_autostart.sh   # Installs the autostart entry and checks the setup
 ├── tools/
 │   ├── fake_board.py          # Board simulator (pseudo serial ports)
 │   ├── regression.py          # End-to-end checks of the app against the simulator
+│   ├── preflight.py           # Read-only check of USB identities and saved state before migration
+│   ├── mutation_check.py      # Fault injection in disposable copies (51 cases)
 │   └── legacy_report.py       # Read-only report on an export from the previous version
 ├── docs/
 │   ├── HARDWARE.md            # Hardware reference and fixed signal settings
-│   └── DEPLOY_AND_TEST.md     # Upgrade procedure and tests on the real hardware
+│   ├── RELEASE_CHANGELOG.md   # What changed in this release, why, and how it was verified
+│   ├── DEPLOY_AND_TEST.md     # Installation, migration and hardware commissioning
+│   └── COMMISSIONING_CHECKLIST.md  # Printable checklist for working at the Pi
 └── README.md
 ```
 
@@ -203,8 +214,9 @@ specac-ht/
 No hardware is needed. From the repository root:
 
 ```sh
-python3 -m unittest discover host/tests
-python3 tools/regression.py            # add --long for checks at the real 30 s interval
+python3 -B -m unittest discover -s host/tests   # v3.0-rc1: Ran 187 tests ... OK
+python3 -B tools/regression.py --long           # v3.0-rc1: 65/65 checks passed. (needs a display)
+python3 -B tools/mutation_check.py              # v3.0-rc1: 51/51 detected (disposable copies)
 ```
 
 The regression script runs the real app against simulated boards (macOS or Linux) and prints one line per check. It briefly opens the app's window a few times.
@@ -212,7 +224,7 @@ To try the app by hand against simulated boards, run `python3 tools/fake_board.p
 
 ## **Chamber Mapping**
 
-The system maps serial numbers to chamber numbers using the `microcontroller_serial.txt` file with the format:
+During operation, ambiguous USB identities are isolated. Other uniquely identified boards remain controllable. A malformed mapping makes the entire installation read-only. Use exactly one unique serial number for each chamber 1–16 in `microcontroller/microcontroller_serial.txt`. Run `python3 tools/preflight.py` before first migration. Exit 0 requires all 16 identities with no extra boards or saved state. Exit 1 signals an invalid setup. Exit 2 means existing state needs review. The example shows the line format.
 
 ```r
 chamber_number:serial_number

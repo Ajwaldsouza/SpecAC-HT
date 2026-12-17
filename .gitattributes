@@ -1,0 +1,5 @@
+# Shell scripts must keep LF line endings so they run on the Pi from any clone
+*.sh text eol=lf
+*.py text eol=lf
+*.md text eol=lf
+microcontroller/microcontroller_serial.txt text eol=lf
