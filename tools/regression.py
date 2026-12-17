@@ -8,7 +8,8 @@ tested without waiting. Every check compares what the simulated boards
 actually received with what they should have received.
 
 Run from the repository root (needs a desktop session, because Tk opens a display):
-    python3 tools/regression.py
+    python3 tools/regression.py          # about 4 minutes
+    python3 tools/regression.py --long   # adds checks at the real 30 s interval (about 2 minutes more)
 Exit status is 0 when every check passes.
 """
 import datetime as dt
@@ -27,6 +28,7 @@ sys.path.insert(0, HERE)
 
 import fake_board  # noqa: E402
 
+LONG = "--long" in sys.argv[1:]
 TMP = tempfile.mkdtemp(prefix="specac_regression_")
 PORTS_FILE = os.path.join(TMP, "ports.json")
 SIM_LOG = os.path.join(TMP, "simulator.log")
@@ -202,8 +204,13 @@ def read_saved():
         return None
 
 
+def writes(board):
+    """Commands that change a board (and its flash). FAN_STATUS health checks are read-only."""
+    return [c for c in board.commands if c[1] != "FAN_STATUS"]
+
+
 def total_commands():
-    return sum(len(b.commands) for b in sim.boards)
+    return sum(len(writes(b)) for b in sim.boards)
 
 
 def errors_shown():
@@ -236,10 +243,10 @@ def scenario():
     sim.replug(16)
     ok = yield wait(lambda: sim.board(16).duties == [0] * 6 and panel_text(16).startswith("OK"), 15)
     check("1b late board gets master OFF automatically without a rescan",
-          ok and sim.board(16).commands[0][1] == "SETALL 0 0 0 0 0 0")
+          ok and writes(sim.board(16))[0][1] == "SETALL 0 0 0 0 0 0")
     app.toggle_all_lights()
     yield wait(boards_idle, 15)
-    before_2 = len(sim_board(2).commands)
+    before_2 = len(writes(sim_board(2)))
 
     # 2. Apply one chamber
     levels_1 = [10, 20, 30, 40, 50, 60]
@@ -247,7 +254,7 @@ def scenario():
     app.apply_board_settings(index_of(1))
     ok = yield wait(lambda: sim_board(1).duties == duties(levels_1), 10)
     check("2 Apply sends the right SETALL to that chamber only",
-          ok and len(sim_board(2).commands) == before_2, f"chamber 1 got {sim_board(1).duties}")
+          ok and len(writes(sim_board(2))) == before_2, f"chamber 1 got {sim_board(1).duties}")
 
     # 3. Apply All, then All Lights OFF and ON
     levels_2 = [5, 0, 70, 0, 0, 100]
@@ -268,7 +275,7 @@ def scenario():
     # Chambers 10 and 11 were never given values: they run their own saved values.
     # Apply All and ticking En must not turn their blank panels into 0%.
     sim.board(10).duties = [7] * 6; sim.board(11).duties = [9] * 6
-    before_10, before_11 = len(sim.board(10).commands), len(sim.board(11).commands)
+    before_10, before_11 = len(writes(sim.board(10))), len(writes(sim.board(11)))
     set_entry(app.led_entries[index_of(1), "RED"], levels_1[2])  # nothing else changed
     app.apply_all_settings()
     yield wait(boards_idle, 10)
@@ -281,7 +288,7 @@ def scenario():
     yield pause(0.5); yield wait(boards_idle, 10)
     check("3d Apply All and En leave chambers that were never set alone (blank, not 0)",
           sim.board(10).duties == [7] * 6 and sim.board(11).duties == [9] * 6
-          and len(sim.board(10).commands) == before_10 and len(sim.board(11).commands) == before_11
+          and len(writes(sim.board(10))) == before_10 and len(writes(sim.board(11))) == before_11
           and 10 not in app.chamber_settings and 11 not in app.chamber_settings
           and ui_levels(10) == [""] * 6 and not app.channel_schedule_vars[(i11, "BLUE")].get()
           and len([d for d in dialogs if d[0] == "showwarning"]) == warned + 1
@@ -320,7 +327,7 @@ def scenario():
     set_clock("12:00")
 
     # 5. Fans (mapped chambers only: an unmapped board's wiring and chamber are unknown)
-    unmapped_fan_commands = lambda: [c for _, c, _ in sim.board(UNMAPPED).commands if c.startswith("FAN")]
+    unmapped_fan_commands = lambda: [c for _, c, _ in writes(sim.board(UNMAPPED)) if c.startswith("FAN")]
     app.fan_speed_var.set("40")
     app.apply_fan_settings()
     ok = yield wait(lambda: all(sim_board(c).fan == 40 for c in MAPPED), 10)
@@ -352,11 +359,11 @@ def scenario():
     one["intensity"]["RED"] = 50
     partial = {"format": 1, "chamber_1": one}
     set_entry(app.led_entries[index_of(2), "RED"], 99)
-    before = len(sim_board(2).commands)
+    before = len(writes(sim_board(2)))
     app._apply_imported_settings_to_ui(partial, "one.json")
     ok = yield wait(lambda: sim_board(1).duties[2] == duties([50])[0] and boards_idle())
     check("6c partial import leaves chamber 2 and its pending edit alone",
-          ok and ui_levels(2)[2] == "99" and len(sim_board(2).commands) == before
+          ok and ui_levels(2)[2] == "99" and len(writes(sim_board(2))) == before
           and read_saved()["chamber_2"]["intensity"]["RED"] == levels_2[2])
 
     off = appmod.build_settings_document({1: one}, False, False, {"enabled": False, "speed": 60})
@@ -460,8 +467,8 @@ def scenario():
     old_port = sim_board(2).device
     sim.unplug(2)
     app.apply_board_settings(index_of(2))
-    ok = yield wait(lambda: panel_text(2).startswith(("No response", "Disconnected")), 25)
-    check("11a an unplugged chamber shows a connection failure in its panel", ok, panel_text(2))
+    ok = yield wait(lambda: panel_text(2) == "Disconnected, checking every 30 s", 25)
+    check("11a an unplugged chamber shows 'Disconnected, checking every 30 s' in its panel", ok, panel_text(2))
     sim.replug(2)
     new_port = sim_board(2).device
     levels_2b = [1, 2, 3, 4, 5, 6]
@@ -479,6 +486,71 @@ def scenario():
     ok = yield wait(lambda: sim_board(2).duties == duties(levels_2) and panel_text(2).startswith("OK"), 25)
     check("11d a board that reboots while connected is reached within the same command", ok,
           f"panel: {panel_text(2)}; got {sim_board(2).duties}")
+
+    # 11e. A board that resets by itself and comes back with older values (its port name
+    # changes while the app still holds the old one open) is corrected with no button pressed.
+    yield wait(boards_idle, 10)
+    yield pause(RECONCILE_SECONDS + 1)
+    b2, fan_now = sim_board(2), sim_board(2).fan
+    b2.saved_duties, b2.saved_fan = [7] * 6, 99
+    log_before = len(log_text())
+    sim.reboot(2)
+    ok = yield wait(lambda: b2.duties == duties(levels_2) and b2.fan == fan_now, RECONCILE_SECONDS * 2 + 10)
+    yield wait(lambda: panel_text(2).startswith("OK"), RECONCILE_SECONDS * 2 + 5)
+    check("11e a board that resets by itself gets its lights and fan back with no button pressed",
+          ok and "replugged or reset" in log_text()[log_before:] and panel_text(2).startswith("OK"),
+          f"got {b2.duties} fan {b2.fan}; panel {panel_text(2)}")
+    # 11f. A fan that is driven but reports 0 rpm raises one alert; it clears when it turns again.
+    alerts_before = list(app.alerts)
+    b3 = sim_board(3)
+    b3.tach_broken = True
+    ok = yield wait(lambda: "check fan or tach" in panel_text(3), RECONCILE_SECONDS * 3 + 10)
+    stall_alerts = [a for a in app.alerts if a not in alerts_before and "Chamber 3" in a and "0 rpm" in a]
+    yield pause(RECONCILE_SECONDS + 1)
+    repeated = [a for a in app.alerts if a not in alerts_before]
+    b3.tach_broken = False
+    cleared = yield wait(lambda: panel_text(3).startswith("OK") and " rpm" in panel_text(3), RECONCILE_SECONDS * 2 + 10)
+    check("11f a driven fan reading 0 rpm shows in its panel with one alert, and clears when it turns",
+          ok and len(stall_alerts) == 1 and len(repeated) == 1 and cleared and b3.fan == 40 and b3.fan == b3.saved_fan,
+          f"panel {panel_text(3)}; new alerts {repeated}")
+    app.clear_alerts()
+
+    # 11g. Commands for an unplugged chamber are not attempted; on return it gets only the newest.
+    sim.unplug(2)
+    gone = yield wait(lambda: panel_text(2) == "Disconnected, checking every 30 s", RECONCILE_SECONDS * 2 + 5)
+    log_before = len(log_text())
+    for value in (21, 22, 23):
+        set_entry(app.led_entries[index_of(2), "UV"], value)
+        app.apply_board_settings(index_of(2))
+    yield pause(2)
+    attempts = log_text()[log_before:].count("CMD chamber=2 ")
+    sim.replug(2)
+    newest = list(levels_2); newest[0] = 23
+    back = yield wait(lambda: sim_board(2).duties == duties(newest), RECONCILE_SECONDS * 2 + 10)
+    yield wait(boards_idle, 10)
+    setall_after = log_text()[log_before:].count("CMD chamber=2 serial") - log_text()[log_before:].count("sent='FAN_SET")
+    check("11g an unplugged chamber is not sent anything; on return it gets only the newest values",
+          gone and attempts == 0 and back and setall_after == 1,
+          f"attempts while unplugged {attempts}; SETALL after return {setall_after}; got {sim_board(2).duties}")
+    set_entry(app.led_entries[index_of(2), "UV"], levels_2[0])
+    app.apply_board_settings(index_of(2))
+    yield wait(lambda: sim_board(2).duties == duties(levels_2), 10)
+
+    # 11h. All Lights OFF then ON while a chamber that was never set is unplugged:
+    # when it comes back it keeps its own values (the OFF was released, not left pending).
+    sim.unplug(10)
+    gone = yield wait(lambda: panel_text(10) == "Disconnected, checking every 30 s", RECONCILE_SECONDS * 2 + 5)
+    sim.board(10).saved_duties = [7] * 6
+    app.toggle_all_lights(); yield wait(boards_idle, 15)   # OFF
+    app.toggle_all_lights(); yield wait(boards_idle, 15)   # ON
+    sent_10 = len(writes(sim.board(10)))
+    sim.replug(10)
+    yield pause(RECONCILE_SECONDS * 2 + 2)
+    lights_sent = [c for _, c, _ in writes(sim.board(10))[sent_10:] if c.startswith("SETALL")]
+    check("11h OFF then ON while a never-set chamber is unplugged: on return it keeps its own light values "
+          "(it gets only the app-wide fan setting)",
+          gone and sim.board(10).duties == [7] * 6 and lights_sent == [] and 10 not in app.chamber_settings,
+          f"chamber 10 now {sim.board(10).duties}; commands {writes(sim.board(10))[sent_10:]}")
 
     # 12. What runs is what was applied, never unapplied edits on screen
     yield pause(0.5)
@@ -524,12 +596,12 @@ def scenario():
 
     uv_on = app.channel_time_entries[(i1, "UV", "on")]
     set_entry(uv_on, "08")  # incomplete time
-    sent_before, errors_before = len(sim_board(1).commands), len(errors_shown())
+    sent_before, errors_before = len(writes(sim_board(1))), len(errors_shown())
     app.apply_board_settings(i1)
     yield pause(1.0)
-    refused = len(errors_shown()) == errors_before + 1 and len(sim_board(1).commands) == sent_before
+    refused = len(errors_shown()) == errors_before + 1 and len(writes(sim_board(1))) == sent_before
     check("12e Apply refuses an incomplete time with a message and sends nothing", refused,
-          f"errors {len(errors_shown()) - errors_before}, commands sent {len(sim_board(1).commands) - sent_before}")
+          f"errors {len(errors_shown()) - errors_before}, commands sent {len(writes(sim_board(1))) - sent_before}")
     if len(errors_shown()) > errors_before:
         dialogs.remove(errors_shown()[-1])  # expected; check 8 counts only unexpected errors
     set_entry(uv_on, "0800")
@@ -556,11 +628,11 @@ def scenario():
                     RECONCILE_SECONDS * 2 + 20)
     check("13b after it answers again it gets the missed change by itself, with no button pressed",
           ok, f"panel 1: {panel_text(1)}; got {sim_board(1).duties}")
-    sent_1, sent_3 = len(sim_board(1).commands), len(sim_board(3).commands)
+    sent_1, sent_3 = len(writes(sim_board(1))), len(writes(sim_board(3)))
     yield pause(RECONCILE_SECONDS * 2 + 1)
     check("13c once a chamber has confirmed its values nothing more is sent",
-          len(sim_board(1).commands) == sent_1 and len(sim_board(3).commands) == sent_3,
-          f"extra commands: chamber 1 {len(sim_board(1).commands) - sent_1}, chamber 3 {len(sim_board(3).commands) - sent_3}")
+          len(writes(sim_board(1))) == sent_1 and len(writes(sim_board(3))) == sent_3,
+          f"extra commands: chamber 1 {len(writes(sim_board(1))) - sent_1}, chamber 3 {len(writes(sim_board(3))) - sent_3}")
     app.toggle_scheduler()
 
     # While a board is slow, repeated Applies must not pile up: only the newest values go out
@@ -589,10 +661,10 @@ def scenario():
     app.toggle_all_lights(); yield wait(boards_idle, 15)  # OFF
     off_ok = sim.board(UNMAPPED).duties == [0] * 6
     sim.board(UNMAPPED).duties = [5] * 6
-    sent_unmapped = len(sim.board(UNMAPPED).commands)
+    sent_unmapped = len(writes(sim.board(UNMAPPED)))
     app.toggle_all_lights(); yield wait(boards_idle, 15)  # ON
     check("14h All Lights OFF darkens a chamber with no settings; ON does not send it zeros",
-          off_ok and sim.board(UNMAPPED).duties == [5] * 6 and len(sim.board(UNMAPPED).commands) == sent_unmapped,
+          off_ok and sim.board(UNMAPPED).duties == [5] * 6 and len(writes(sim.board(UNMAPPED))) == sent_unmapped,
           f"off ok {off_ok}; unmapped board now {sim.board(UNMAPPED).duties}")
     saved = read_saved()
     check("14a every applied change is saved; chambers never given values and unmapped boards are left out",
@@ -664,12 +736,14 @@ def poll(condition, timeout):
     return condition()
 
 
-def expected_outputs():
+def expected_outputs(chambers=(1, 2, 3)):
     """What each mapped chamber should run now, from the saved file."""
     doc = appmod.parse_settings_document(read_saved())
     now = dt.datetime.now().strftime("%H:%M")
     fan = doc["fan"]["speed"] if doc["fan"] and doc["fan"]["enabled"] else 0
-    return {c: (list(appmod.compute_duties(doc["chambers"][c], now, doc["master_on"])), fan) for c in (1, 2, 3)}
+    if chambers is None:
+        chambers = [c for c in MAPPED if c in doc["chambers"]]
+    return {c: (list(appmod.compute_duties(doc["chambers"][c], now, doc["master_on"])), fan) for c in chambers}
 
 
 def scramble():
@@ -683,10 +757,58 @@ def restored(expected):
     return all([sim_board(c).duties, sim_board(c).fan] == [exp[0], exp[1]] for c, exp in expected.items())
 
 
+def long_phase():
+    """At the real 30 s interval: all 16 mapped boards absent at start and plugged in
+    together, then a board that resets by itself. Each must be back within one interval
+    and a margin."""
+    doc = read_saved()
+    for c in MAPPED:  # give every chamber its own values, so a mix-up would show
+        if f"chamber_{c}" not in doc:
+            cfg = appmod.default_chamber_settings()
+            cfg["intensity"]["RED"] = c
+            cfg["intensity"]["BLUE"] = 100 - c
+            doc[f"chamber_{c}"] = cfg
+    appmod.save_settings_file(appmod.SETTINGS_FILE, doc)
+    expected = expected_outputs(None)
+    for c in MAPPED:
+        sim.unplug(c)
+        sim_board(c).saved_duties, sim_board(c).saved_fan = [7] * 6, 99  # what they come back with
+    unmapped_before = len(writes(sim.board(UNMAPPED)))
+    log_start = len(log_text())
+    proc = start_app()
+    try:
+        started = poll(lambda: "Sending saved settings" in log_text()[log_start:], 30)
+        time.sleep(3)
+        sent_while_absent = total_commands()
+        for c in MAPPED:
+            sim.replug(c)
+        plugged = time.time()
+        ok = poll(lambda: restored(expected), 45)
+        took = time.time() - plugged
+        check(f"15a [long] all {len(expected)} chambers absent at start, plugged in together: "
+              "each gets its own values within one 30 s interval",
+              started and len(expected) == len(MAPPED) and ok and took <= 40 and total_commands() > sent_while_absent,
+              f"started {started}; took {took:.1f} s; wrong: "
+              f"{[(c, sim_board(c).duties, sim_board(c).fan) for c in expected if [sim_board(c).duties, sim_board(c).fan] != list(expected[c])]}")
+        check("15b [long] the unmapped board got no command", len(writes(sim.board(UNMAPPED))) == unmapped_before,
+              str(writes(sim.board(UNMAPPED))[unmapped_before:]))
+        time.sleep(5)
+        b = sim_board(2)
+        b.saved_duties, b.saved_fan = [7] * 6, 99
+        sim.reboot(2)
+        rebooted = time.time()
+        ok = poll(lambda: [b.duties, b.fan] == [expected[2][0], expected[2][1]], 45)
+        took = time.time() - rebooted
+        check("15c [long] a board that resets by itself is corrected within one 30 s interval",
+              ok and took <= 40, f"took {took:.1f} s; got {b.duties} fan {b.fan}")
+    finally:
+        kill_app(proc)
+
+
 def process_phase():
     expected = expected_outputs()
     scramble()
-    unmapped_before = len(sim.board(UNMAPPED).commands)
+    unmapped_before = len(writes(sim.board(UNMAPPED)))
     log_start = len(log_text())
     proc = start_app()
     try:
@@ -696,7 +818,7 @@ def process_phase():
               ok and "Resuming the scheduler" in later and "Scheduler started." in later,
               f"expected {expected}; got {[(sim_board(c).duties, sim_board(c).fan) for c in (1, 2, 3)]}")
         check("14d a board with no saved settings (unmapped) is left alone",
-              len(sim.board(UNMAPPED).commands) == unmapped_before, sim.board(UNMAPPED).commands[-1:])
+              len(writes(sim.board(UNMAPPED))) == unmapped_before, writes(sim.board(UNMAPPED))[-1:])
     finally:
         kill_app(proc)
 
@@ -710,6 +832,9 @@ def process_phase():
               f"got {[(sim_board(c).duties, sim_board(c).fan) for c in (1, 2, 3)]}")
     finally:
         kill_app(proc)
+
+    if LONG:
+        long_phase()
 
     garbage = '{"chamber_1": {"intensity": '  # cut off mid-write, as by a crash in older versions
     with open(appmod.SETTINGS_FILE, "w", encoding="utf-8") as f:

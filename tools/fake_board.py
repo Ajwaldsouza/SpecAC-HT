@@ -21,6 +21,9 @@ Control commands, typed into the simulator (or written to the --control FIFO):
     reboot N          unplug and replug board N; it restores its saved state
     mute N            board N stops answering, as if hung
     unmute N          board N answers again
+    stall N           board N's fan tach reads 0 rpm (stalled fan, or tach not wired)
+    unstall N         board N's tach works again
+    forget N          board N loses its saved values (a later reboot brings it back all off)
     quit
 
 macOS and Linux only (uses pseudo-terminals).
@@ -69,6 +72,7 @@ class FakeBoard:
         self.fan = 0
         self.saved_fan = 0
         self.muted = False
+        self.tach_broken = False  # FAN_STATUS reports 0 pulses (stalled fan or tach not wired)
         self.buffer = b""
         self.commands = []      # (time, command line, reply or None)
         self.past_devices = set()  # every port name this board has had
@@ -188,11 +192,21 @@ class Simulator:
                 self.mute(args[0], True); return f"board {args[0]} muted"
             if cmd == "unmute":
                 self.mute(args[0], False); return f"board {args[0]} unmuted"
+            if cmd in ("stall", "unstall"):
+                with self.lock:
+                    self.board(args[0]).tach_broken = cmd == "stall"
+                return f"board {args[0]} fan tach {'reads 0 rpm' if cmd == 'stall' else 'works'}"
+            if cmd == "forget":
+                with self.lock:
+                    b = self.board(args[0])
+                    b.saved_duties, b.saved_fan = [0] * NUM_CHANNELS, 0
+                return f"board {args[0]} lost its saved values; 'reboot {args[0]}' brings it back with all off"
             if cmd == "quit":
                 self._stop.set(); return "stopping"
         except (IndexError, ValueError):
             pass
-        return "commands: status | unplug N | replug N | reboot N | mute N | unmute N | quit"
+        return ("commands: status | unplug N | replug N | reboot N | mute N | unmute N | "
+                "stall N | unstall N | forget N | quit")
 
     # --- internals ---
     def _plug(self, b):
@@ -311,8 +325,10 @@ class Simulator:
                 b.fan = b.saved_fan = 0
                 return "OK"
             if parts[0] == "FAN_STATUS":
-                pulses_per_second = round(3800 * b.fan / 100 / 30)  # Delta fan: 2 pulses per turn
-                return f"FAN:{b.fan}:{pulses_per_second}"
+                duty = int(b.fan / 100 * 65535)         # as set_fan_speed() stores it
+                percent = int(duty / 65535 * 100)       # as FAN_STATUS reads it back: 40 -> 39
+                pulses_per_second = 0 if b.tach_broken else round(3800 * b.fan / 100 / 30)  # 2 pulses per turn
+                return f"FAN:{percent}:{pulses_per_second}"
             return "ERR:INVALID_CMD"
         except Exception as e:
             return f"ERR:{e}"

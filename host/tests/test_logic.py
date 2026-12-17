@@ -180,6 +180,74 @@ class ResolvePort(unittest.TestCase):
         self.assertIn("Could not list USB ports", board.last_error)
 
 
+class HealthCheck(unittest.TestCase):
+    """The 30 s FAN_STATUS check: read-only, finds resets, never resends in a loop."""
+    def setUp(self):
+        gui.setup_logging(log_file=os.devnull)
+        gui.log.removeHandler(gui._log_handlers[0])
+        self.board = OfflineBoard()
+        self.app = bare_app([self.board], {7: gui.default_chamber_settings()})
+        self.board.send_led_command([5] * 6, 0); self.board.set_fan_speed_command(50, 0)
+        self.board.drain(); self.board.sent.clear()
+
+    def inventory(self, device="/dev/test"):
+        self.board.is_connected = True
+        self.app._reconcile_inventory(self.app.boards, {"SERIAL1": device})
+        self.board.drain()
+        while not self.board.gui_queue.empty():
+            action = self.board.gui_queue.get()
+            if isinstance(action, gui.ProbeResult): self.app._handle_probe_result(action)
+
+    def test_matching_readback_writes_nothing(self):
+        for _ in range(3): self.inventory()
+        self.assertEqual(self.board.sent, ["FAN_STATUS"] * 3)  # 50% reads back as 49%: a match
+        self.assertEqual((self.board.observed_fan, self.board.observed_rpm), (49, 1890))
+        text, colour = self.app.panel_status(self.board)
+        self.assertTrue(text.startswith("OK ") and "fan 49% 1890 rpm" in text, text)
+        self.assertEqual(colour, gui.UI_COLORS["success"])
+
+    def test_reset_is_found_and_values_resent_once(self):
+        self.board.fan_on_board = 0  # the board reset and restored an older fan value from flash
+        self.inventory()
+        self.assertEqual(self.board.sent, ["FAN_STATUS", "SETALL 5 5 5 5 5 5", "FAN_SET 50"])
+        self.board.sent.clear()
+        self.inventory()
+        self.assertEqual(self.board.sent, ["FAN_STATUS"])
+
+    def test_readback_that_stays_off_is_reported_not_resent_forever(self):
+        self.board.fan_reading = (10, 50)
+        for _ in range(5): self.inventory()
+        self.assertEqual(self.board.sent.count("FAN_SET 50"), 1)  # one resend, then no more flash writes
+        self.assertTrue(self.board.readback_suspect)
+        self.assertTrue(any("not resent again" in a for a in self.app.alerts))
+
+    def test_stalled_fan_is_alerted_once_after_two_checks(self):
+        self.board.fan_reading = (49, 0)
+        self.inventory()
+        self.assertEqual(self.app.alerts, [])  # one reading of 0 rpm may be a fan still spinning up
+        for _ in range(3): self.inventory()
+        self.assertEqual(len([a for a in self.app.alerts if "0 rpm" in a]), 1)
+        self.assertIn("check fan or tach", self.app.panel_status(self.board)[0])
+        self.assertNotIn("FAN_SET 50", self.board.sent)
+
+    def test_new_port_means_replugged_and_resends(self):
+        self.inventory(device="/dev/ttyACM9")
+        self.assertTrue(self.board._reopen)
+        self.assertEqual(self.board.sent, ["SETALL 5 5 5 5 5 5", "FAN_SET 50"])
+
+    def test_superseded_inventory_changes_nothing(self):
+        old_boards = list(self.app.boards)
+        self.app.boards = [OfflineBoard()]  # a manual scan replaced the boards meanwhile
+        self.app._reconcile_inventory(old_boards, {})
+        self.assertTrue(self.board.present)
+        self.board.drain()
+        self.assertEqual(self.board.sent, [])
+
+    def test_board_on_no_port_shows_disconnected(self):
+        self.app._reconcile_inventory(self.app.boards, {})
+        self.assertEqual(self.app.panel_status(self.board)[0], "Disconnected, checking every 30 s")
+
+
 class FakeSerial:
     """A serial port for one connection. replies: list of bytes or exceptions, one per write."""
     script = []      # shared: one entry per command written, across reconnects
@@ -337,6 +405,8 @@ class OfflineBoard(gui.BoardConnection):
         self.sent = []
         self.replies = []  # True / False per command; default True
         self.during_send = None  # optional callback run while a command is "on the wire"
+        self.fan_reading = None  # FAN_STATUS reply (percent, pulses); default: as the firmware reads back
+        self.fan_on_board = 0
 
     def _start_command_processor(self):
         pass  # the test runs the queue itself
@@ -347,13 +417,35 @@ class OfflineBoard(gui.BoardConnection):
             callback, self.during_send = self.during_send, None
             callback()
         ok = self.replies.pop(0) if self.replies else True
-        return (True, "Success") if ok else (False, "Max retries exceeded: timeout")
+        if not ok: return False, "Max retries exceeded: timeout"
+        if command_str.startswith("FAN_SET"): self.fan_on_board = int(command_str.split()[1])
+        if command_str == "FAN_STATUS":
+            reading = self.fan_reading or (int(int(self.fan_on_board / 100 * 65535) / 65535 * 100),
+                                           round(3800 * self.fan_on_board / 100 / 30))
+            return True, reading
+        return True, "Success"
 
     def drain(self):
         while not self.command_queue.empty():
             command_type, args, idx = self.command_queue.get()
             if command_type == self.CMD_SYNC: self._run_sync(idx)
+            elif command_type == self.CMD_PROBE: self._run_probe(idx)
             else: self._execute_command(command_type, args, idx)
+
+
+def bare_app(boards, chamber_settings=None):
+    """An LEDControlGUI with no window, enough for inventory and panel status logic."""
+    from unittest.mock import Mock
+    app = gui.LEDControlGUI.__new__(gui.LEDControlGUI)
+    app.boards = boards
+    app.board_status_labels = {i: Mock() for i in range(len(boards))}
+    app.background_operations = {}
+    app.cached_colors = gui.UI_COLORS
+    app.chamber_settings = chamber_settings or {}
+    app.board_failing_since, app.board_last_ok = {}, {}
+    app.board_stall_reported, app._probe_failures_logged = set(), set()
+    app.alerts = []; app.alert_var = Mock()
+    return app
 
 
 class DesiredState(unittest.TestCase):
@@ -370,25 +462,20 @@ class DesiredState(unittest.TestCase):
         self.assertEqual(self.board.sent, [])
 
     def test_late_board_gets_latest_settings_without_manual_scan(self):
-        from unittest.mock import Mock
-        app = gui.LEDControlGUI.__new__(gui.LEDControlGUI)
-        app.boards = [self.board]
-        app.board_status_labels = {0: Mock()}
-        app.background_operations = {}
-        app.cached_colors = gui.UI_COLORS
+        app = bare_app([self.board])
         self.board.present = False
         self.board.send_led_command([3] * 6, 0)
         self.board.set_fan_speed_command(60, 0)
         self.board.send_led_command([8] * 6, 0)
         self.board.drain()
         self.assertEqual(self.board.sent, [])
-        app._reconcile_inventory(app.boards, {"SERIAL1"})
+        app._reconcile_inventory(app.boards, {"SERIAL1": "/dev/test"})
         self.board.drain()
         self.assertEqual(self.board.sent, ["SETALL 8 8 8 8 8 8", "FAN_SET 60"])
-        app._reconcile_inventory(app.boards, set())
+        app._reconcile_inventory(app.boards, {})
         self.board.drain()
         self.assertFalse(self.board.present)
-        app._reconcile_inventory(app.boards, {"SERIAL1"})
+        app._reconcile_inventory(app.boards, {"SERIAL1": "/dev/test"})
         self.board.drain()
         self.assertEqual(self.board.sent, ["SETALL 8 8 8 8 8 8", "FAN_SET 60"] * 2)
 
