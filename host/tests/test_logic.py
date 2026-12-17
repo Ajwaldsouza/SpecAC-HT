@@ -171,10 +171,100 @@ class ResolvePort(unittest.TestCase):
         self.assertIsNone(board._resolve_port())
         self.assertEqual(board.port, "/dev/old")
 
-    def test_listing_failure_falls_back_to_last_port(self):
+    def test_listing_failure_means_not_connected(self):
+        # Not the last port: Linux may have given that name to another chamber's board.
         self._set_env("/nonexistent/ports.json")
         board = self._board()
-        self.assertEqual(board._resolve_port(), "/dev/old")
+        self.assertIsNone(board._resolve_port())
+        self.assertFalse(board._connect())
+        self.assertIn("Could not list USB ports", board.last_error)
+
+
+class FakeSerial:
+    """A serial port for one connection. replies: list of bytes or exceptions, one per write."""
+    script = []      # shared: one entry per command written, across reconnects
+    opened = []      # every FakeSerial created
+    def __init__(self, **kwargs):
+        self.port = kwargs.get("port"); self.written = []; self.in_waiting = 0; self.pending = b""
+        FakeSerial.opened.append(self)
+    def write(self, data):
+        self.written.append(data.decode().strip())
+        reply = FakeSerial.script.pop(0) if FakeSerial.script else b"OK\r\n"
+        if isinstance(reply, Exception): raise reply
+        self.pending = reply
+    def flush(self): pass
+    def readline(self):
+        reply, self.pending = self.pending, b""
+        return reply
+    def reset_input_buffer(self): pass
+    def close(self): pass
+
+
+class Confirmations(unittest.TestCase):
+    """A confirmation holds only for the connection it was given on; replies are matched exactly."""
+    def setUp(self):
+        import queue
+        from unittest.mock import patch
+        gui.setup_logging(log_file=os.devnull)
+        gui.log.removeHandler(gui._log_handlers[0])
+        FakeSerial.script, FakeSerial.opened = [], []
+        for target, value in ((gui.serial, "Serial"), (gui.time, "sleep")):
+            patcher = patch.object(target, value, FakeSerial if value == "Serial" else (lambda s: None))
+            patcher.start(); self.addCleanup(patcher.stop)
+        patcher = patch.object(gui, "list_board_ports", lambda: [("/dev/ttyACM0", "SERIAL1")])
+        patcher.start(); self.addCleanup(patcher.stop)
+        self.board = gui.BoardConnection("/dev/ttyACM0", "SERIAL1", queue.Queue(), 4)
+        self.board._stop_command_processor()  # the test runs the queue itself
+        self.addCleanup(self.board.cleanup)
+
+    def run_queue(self):
+        while not self.board.command_queue.empty():
+            kind, args, idx = self.board.command_queue.get()
+            if kind == self.board.CMD_SYNC: self.board._run_sync(idx)
+
+    def written(self):
+        return [c for port in FakeSerial.opened for c in port.written]
+
+    def test_reconnect_clears_both_confirmations_and_resends_both(self):
+        b = self.board
+        b.send_led_command([1, 2, 3, 4, 5, 6], 0); b.set_fan_speed_command(50, 0)
+        self.run_queue()
+        self.assertEqual((b.confirmed_leds, b.confirmed_fan), ((1, 2, 3, 4, 5, 6), 50))
+        # The board was unplugged and came back: the next command fails once, then the app reconnects.
+        FakeSerial.script = [gui.serial.SerialException("device reports readiness but returned no data")]
+        b.send_led_command([1, 2, 3, 4, 5, 6], 0)
+        self.run_queue()
+        self.assertEqual(len(FakeSerial.opened), 2)
+        self.assertEqual(self.written()[2:], ["SETALL 1 2 3 4 5 6", "SETALL 1 2 3 4 5 6", "FAN_SET 50"])
+        self.assertEqual((b.confirmed_leds, b.confirmed_fan), ((1, 2, 3, 4, 5, 6), 50))
+
+    def test_reconnect_while_sending_the_fan_resends_the_lights(self):
+        b = self.board
+        b.send_led_command([7] * 6, 0); b.set_fan_speed_command(40, 0)
+        FakeSerial.script = [b"OK\r\n", gui.serial.SerialException("gone")]
+        self.run_queue()
+        self.assertEqual(self.written(), ["SETALL 7 7 7 7 7 7", "FAN_SET 40", "FAN_SET 40", "SETALL 7 7 7 7 7 7"])
+        self.assertEqual((b.confirmed_leds, b.confirmed_fan), ((7,) * 6, 40))
+        self.assertFalse(b.needs_sync())
+
+    def test_only_an_exact_ok_confirms(self):
+        b = self.board
+        FakeSerial.script = [b"NOT OK\r\n"] * 3
+        b.send_led_command([1] * 6, 0)
+        self.run_queue()
+        self.assertIsNone(b.confirmed_leds)
+        FakeSerial.script = [b"OK\r\n"]
+        b.send_led_command([1] * 6, 0)
+        self.run_queue()
+        self.assertEqual(b.confirmed_leds, (1,) * 6)
+
+    def test_fan_status_reply_is_parsed(self):
+        FakeSerial.script = [b"FAN:39:52\r\n"]
+        self.assertEqual(self.board._send_receive_command("FAN_STATUS", self.board._parse_fan_status),
+                         (True, (39, 52)))
+        FakeSerial.script = [b"OK\r\n"] * 3
+        ok, _ = self.board._send_receive_command("FAN_STATUS", self.board._parse_fan_status)
+        self.assertFalse(ok)
 
 
 class ComputeDuties(unittest.TestCase):
@@ -251,7 +341,7 @@ class OfflineBoard(gui.BoardConnection):
     def _start_command_processor(self):
         pass  # the test runs the queue itself
 
-    def _send_receive_command(self, command_str):
+    def _send_receive_command(self, command_str, parse=None):
         self.sent.append(command_str)
         if self.during_send:
             callback, self.during_send = self.during_send, None

@@ -575,9 +575,12 @@ def scenario():
     final = [15, 0, 50, 0, 0, 0]
     ok = yield wait(lambda: sim_board(3).duties == duties(final), 30)
     yield pause(2.0)
-    sends = log_text()[log_before:].count("CMD chamber=3 ")
+    sent = log_text()[log_before:]
+    sends = sent.count("CMD chamber=3 serial") - sent.count("sent='FAN_SET")
+    fan_resends = sent.count("sent='FAN_SET")  # the reconnect after the timeouts resends the fan once
     check("13d five Applies to a slow chamber end on the last value without sending all five",
-          ok and sends <= 2, f"commands sent {sends}; got {sim_board(3).duties}")
+          ok and sends <= 2 and fan_resends <= 1,
+          f"lights sent {sends}, fan resent {fan_resends}; got {sim_board(3).duties}")
 
     # 14. Settings are saved on every applied change and survive a rescan
     unmapped = next(b for b in app.boards if b.chamber_number >= appmod.TEMP_CHAMBER_START)

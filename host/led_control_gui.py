@@ -566,6 +566,7 @@ class BoardConnection:
         self.serial_conn = None
         self.is_connected = False
         self.last_error = ""
+        self._port_problem = None
         self.fan_speed = 0
         self.fan_enabled = False
         self.lock = threading.RLock() # Held for the whole of serial I/O (connect, send, retries)
@@ -593,11 +594,14 @@ class BoardConnection:
         """Find this board's current port from its serial number. After a replug or a
         USB hub reset the OS may give it a new name (e.g. ttyACM3 -> ttyACM7).
         Returns None if the board is not connected at all."""
+        self._port_problem = None
         try:
             ports = list_board_ports()
         except Exception as e:
-            log.warning(f"[{self.label}] Could not list ports ({e}); trying the last known port.")
-            return self.port
+            # Not the last known port: after a replug the OS may have given that name to
+            # another chamber's board, and the protocol cannot tell boards apart.
+            self._port_problem = f"Could not list USB ports ({e})"
+            return None
         for device, serial_number in ports:
             if serial_number == self.serial_number:
                 if device != self.port:
@@ -610,7 +614,7 @@ class BoardConnection:
         """Synchronous connect attempt (called within locked context)."""
         if self.is_connected: return True
         if self._resolve_port() is None:
-            self.last_error = "Board not connected (its serial number is not on any USB port)"
+            self.last_error = self._port_problem or "Board not connected (its serial number is not on any USB port)"
             self.is_connected = False
             self.serial_conn = None
             log.warning(f"[{self.label}] {self.last_error}")
@@ -628,7 +632,13 @@ class BoardConnection:
                 self.serial_conn.reset_input_buffer()
             self.is_connected = True
             self.last_error = ""
-            # print(f"[{self.port}] Connection successful.") # Less verbose
+            # A confirmation holds only for the connection it was given on: across a
+            # reconnect the board may have reset and restored older values from flash.
+            with self.state_lock:
+                had = self.confirmed_leds is not None or self.confirmed_fan is not None
+                self.confirmed_leds = None; self.confirmed_fan = None
+            if had:
+                log.info(f"[{self.label}] reconnected: its values will be sent again")
             return True
         except serial.SerialException as e:
             self.last_error = f"Serial Error: {str(e)}"
@@ -653,8 +663,23 @@ class BoardConnection:
         self.serial_conn = None
         # print(f"[{self.port}] Disconnected.") # Less verbose
 
-    def _send_receive_command(self, command_str):
-        """Sends command, reads response line. Handles retries and reconnect."""
+    def _expect_ok(self, line):
+        """Reply parser for SETALL and FAN_SET: exactly OK."""
+        if line == self.RESP_OK: return True, "Success"
+        raise IOError(f"Unexpected response: {line!r}")
+
+    def _parse_fan_status(self, line):
+        """Reply parser for FAN_STATUS: 'FAN:<percent>:<pulses per second>'."""
+        parts = line.split(b":")
+        if len(parts) == 3 and parts[0] == b"FAN":
+            try: return True, (int(parts[1]), int(parts[2]))
+            except ValueError: pass
+        raise IOError(f"Unexpected response: {line!r}")
+
+    def _send_receive_command(self, command_str, parse=None):
+        """Send one command and read one reply line, with retries and reconnects.
+        Returns (True, parsed reply) or (False, error text)."""
+        parse = parse or self._expect_ok
         with self.lock:
             if not self.is_connected:
                 if not self._connect():
@@ -672,23 +697,16 @@ class BoardConnection:
                     if self.serial_conn.in_waiting > 0:
                         self.serial_conn.reset_input_buffer()
 
-                    # Send command
                     self.serial_conn.write(command_bytes)
                     self.serial_conn.flush()
-
-                    # Read response line (more efficient than byte-by-byte)
                     response_bytes = self.serial_conn.readline()
-
-                    # Process response
-                    if self.RESP_OK in response_bytes:
-                        return True, "Success"
-                    elif response_bytes.startswith(self.RESP_ERR_PREFIX):
-                        error_msg = response_bytes[len(self.RESP_ERR_PREFIX):].strip().decode('utf-8', errors='ignore')
+                    if not response_bytes: # Timeout occurred (readline returned empty)
+                        raise TimeoutError("Timeout waiting for response")
+                    line = response_bytes.strip()
+                    if line.startswith(self.RESP_ERR_PREFIX):
+                        error_msg = line[len(self.RESP_ERR_PREFIX):].decode('utf-8', errors='ignore')
                         return False, f"Board Error: {error_msg}"
-                    elif not response_bytes: # Timeout occurred (readline returned empty)
-                         raise TimeoutError("Timeout waiting for response")
-                    else: # Unexpected response
-                         raise IOError(f"Unexpected response: {response_bytes}")
+                    return parse(line)
 
                 except (serial.SerialTimeoutException, TimeoutError, IOError, serial.SerialException, ConnectionError) as e:
                     retries += 1
@@ -697,7 +715,7 @@ class BoardConnection:
                     self._disconnect() # Disconnect on any communication error
                     if retries > self.MAX_RETRIES:
                         return False, f"Max retries exceeded: {self.last_error}"
-                    time.sleep(self.RETRY_DELAY * retries) # Exponential backoff might be better
+                    time.sleep(self.RETRY_DELAY * retries)
 
                 except Exception as e: # Catch unexpected errors
                     self.last_error = f"Unexpected Send/Receive Error: {e}"
@@ -759,14 +777,20 @@ class BoardConnection:
         with self.state_lock:
             self._sync_queued = False; self._sync_running = True
         try:
-            for kind, command in (("leds", self.CMD_SETALL), ("fan", self.CMD_FAN_SET)):
-                with self.state_lock:
-                    value = self._take_pending(kind)
-                if value is None: continue
-                ok = self._execute_command(command, value, board_idx)
-                with self.state_lock:
-                    setattr(self, f"confirmed_{kind}", value if ok else None)
-                if not ok: break  # board not answering; the rest waits for the retry
+            # A reconnect while sending one value clears the confirmation of the value
+            # sent before it, so pass again (at most twice more) until nothing is pending.
+            for _ in range(3):
+                sent = False
+                for kind, command in (("leds", self.CMD_SETALL), ("fan", self.CMD_FAN_SET)):
+                    with self.state_lock:
+                        value = self._take_pending(kind)
+                    if value is None: continue
+                    sent = True
+                    ok = self._execute_command(command, value, board_idx)
+                    with self.state_lock:
+                        setattr(self, f"confirmed_{kind}", value if ok else None)
+                    if not ok: return  # board not answering; the rest waits for the retry
+                if not sent: return
         finally:
             with self.state_lock: self._sync_running = False
 
