@@ -405,6 +405,92 @@ class SchedulerRestart(unittest.TestCase):
             self.assertEqual(len(board.sent), 3)
 
 
+class SettingsValidation(unittest.TestCase):
+    """Startup and Import read settings with the same rules."""
+    def setUp(self):
+        import tempfile
+        self.dir = tempfile.mkdtemp()
+        self.path = os.path.join(self.dir, "settings.json")
+        self.addCleanup(__import__("shutil").rmtree, self.dir, True)
+
+    def chamber(self, red):
+        c = gui.default_chamber_settings(); c["intensity"]["RED"] = red
+        return c
+
+    def startup(self, text):
+        with open(self.path, "w", encoding="utf-8") as f: f.write(text)
+        return gui.load_settings_file(self.path)
+
+    def doc(self, **extra):
+        import json
+        d = {"format": 1, "master_on": True, "scheduler_running": False, "chamber_1": self.chamber(10)}
+        d.update(extra)
+        return json.dumps(d)
+
+    def test_format_must_be_this_version(self):
+        for value in (99, 2, True, "1", 0, -1, 1.0, None):
+            loaded, problem = self.startup(self.doc(format=value))
+            self.assertIsNone(loaded, value)
+            self.assertIn("Nothing was sent", problem)
+            with self.assertRaises(ValueError):
+                gui.parse_import_document(gui.read_settings_text(self.doc(format=value)), {1})
+
+    def test_startup_refuses_a_file_without_format(self):
+        import json
+        self.assertIsNone(self.startup(json.dumps({"master_on": True, "chamber_1": self.chamber(10)}))[0])
+        loaded, problem = self.startup(json.dumps({"chamber_1": self.chamber(10)}))  # an old export
+        self.assertIsNone(loaded)
+        self.assertIn("use Import", problem)
+
+    def test_misspelt_chamber_keys_are_never_read_as_chamber_1(self):
+        import json
+        for key in ("chamber_1backup", "chamber_01", "chamber_1 ", "Chamber_1"):
+            text = json.dumps({"format": 1, "chamber_1": self.chamber(10), key: self.chamber(99)})
+            loaded, problem = self.startup(text)
+            self.assertEqual(loaded["chambers"][1]["intensity"]["RED"], 10, key)
+            self.assertEqual(set(loaded["chambers"]), {1}, key)
+            self.assertIn(key, problem)
+            with self.assertRaises(ValueError):
+                gui.parse_import_document(gui.read_settings_text(text), {1})
+
+    def test_repeated_chamber_key_skips_that_chamber(self):
+        import json
+        text = ('{"format": 1, "chamber_2": %s, "chamber_1": %s, "chamber_1": %s}'
+                % (json.dumps(self.chamber(20)), json.dumps(self.chamber(10)), json.dumps(self.chamber(61))))
+        loaded, problem = self.startup(text)
+        self.assertEqual(set(loaded["chambers"]), {2})
+        self.assertIn("chamber_1", problem)
+        with self.assertRaises(ValueError):
+            gui.parse_import_document(gui.read_settings_text(text), {1, 2})
+
+    def test_repeated_value_inside_a_chamber_skips_that_chamber(self):
+        import json
+        inner = json.dumps(self.chamber(10)).replace('"RED": 10', '"RED": 10, "RED": 90')
+        loaded, problem = self.startup('{"format": 1, "chamber_1": %s, "chamber_2": %s}' % (inner, json.dumps(self.chamber(20))))
+        self.assertEqual(set(loaded["chambers"]), {2})
+
+    def test_repeated_app_wide_key_refuses_the_file(self):
+        self.assertIsNone(self.startup('{"format": 1, "master_on": false, "master_on": true}')[0])
+
+    def test_fan_on_at_zero_is_invalid(self):
+        loaded, problem = self.startup(self.doc(fan={"enabled": True, "speed": 0}))
+        self.assertIsNone(loaded["fan"])           # fans are left as they are
+        self.assertEqual(set(loaded["chambers"]), {1})
+        self.assertIn("fan", problem)
+        with self.assertRaises(ValueError):
+            gui.parse_import_document(gui.read_settings_text(self.doc(fan={"enabled": True, "speed": 0})), {1})
+
+    def test_fan_off_values_are_valid(self):
+        for fan in ({"enabled": False, "speed": 0}, {"enabled": False, "speed": 60}, {"enabled": True, "speed": 1}):
+            loaded, problem = self.startup(self.doc(fan=fan))
+            self.assertEqual(loaded["fan"], fan); self.assertIsNone(problem)
+
+    def test_one_corrupt_chamber_leaves_the_others(self):
+        loaded, problem = self.startup(self.doc(chamber_2={"intensity": {}}))
+        self.assertEqual(set(loaded["chambers"]), {1})
+        self.assertIn("chamber_2", problem)
+
+
 class ImportSettings(unittest.TestCase):
     def test_legacy_export_leaves_missing_switches_unchanged(self):
         cfg = gui.default_chamber_settings()
@@ -515,8 +601,8 @@ class SettingsFile(unittest.TestCase):
                 gui.parse_chamber_settings(bad)
 
     def test_save_replaces_the_old_file(self):
-        gui.save_settings_file(self.path, {"master_on": True})
-        gui.save_settings_file(self.path, {"master_on": False})
+        gui.save_settings_file(self.path, {"format": 1, "master_on": True})
+        gui.save_settings_file(self.path, {"format": 1, "master_on": False})
         self.assertFalse(gui.load_settings_file(self.path)[0]["master_on"])
 
 

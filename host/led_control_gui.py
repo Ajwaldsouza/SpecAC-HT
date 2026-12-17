@@ -140,7 +140,8 @@ def setup_logging(log_file=None, max_bytes=5 * 1024 * 1024, backup_count=5):
 # ** MODIFIED: Updated regex to match HHMM format **
 TIME_PATTERN = re.compile(r'^([0-1][0-9]|2[0-3])([0-5][0-9])$') # HHMM format
 SERIAL_MAPPING_PATTERN = re.compile(r'^(\d+):(.+)$')
-CHAMBER_NUM_PATTERN = re.compile(r'chamber_(\d+)')
+CHAMBER_KEY_PATTERN = re.compile(r'chamber_([1-9][0-9]*)')  # use fullmatch: 'chamber_01' and 'chamber_1x' are not chamber 1
+LEGACY_BOARD_KEY_PATTERN = re.compile(r'board_[0-9]+')       # old exports used this for a board without a chamber number
 DUTY_CYCLE_LOOKUP = {i: int((i / 100.0) * 4095) for i in range(101)}
 ZERO_DUTY_CYCLES = tuple([0] * NUM_LED_CHANNELS) # Use tuple for immutable zero array
 # --- End Cached Regex and Lookups ---
@@ -255,28 +256,94 @@ def parse_chamber_settings(cfg):
     return out
 
 def parse_fan_settings(fan):
+    """A validated fan setting. "On at 0%" is refused: fans that are on need a speed."""
     if not isinstance(fan, dict) or not isinstance(fan.get("enabled"), bool):
         raise ValueError(f"fan settings invalid: {fan!r}")
-    return {"enabled": fan["enabled"], "speed": _check_percent(fan.get("speed"), "fan speed")}
+    speed = _check_percent(fan.get("speed"), "fan speed")
+    if fan["enabled"] and speed == 0:
+        raise ValueError("fan settings say on at 0%")
+    return {"enabled": fan["enabled"], "speed": speed}
+
+def parse_chamber_key(key):
+    """The chamber number for a key written exactly as 'chamber_N', else None."""
+    match = CHAMBER_KEY_PATTERN.fullmatch(key) if isinstance(key, str) else None
+    return int(match.group(1)) if match else None
+
+class _JsonObject(dict):
+    """A JSON object that remembers keys it saw more than once (json keeps the last)."""
+    duplicates = ()
+
+def _pairs_hook(pairs):
+    obj = _JsonObject()
+    duplicates = []
+    for key, value in pairs:
+        if key in obj: duplicates.append(key)
+        obj[key] = value
+    obj.duplicates = tuple(duplicates)
+    return obj
+
+def read_settings_text(text):
+    """Parse settings JSON. Objects keep a .duplicates list of repeated keys."""
+    return json.loads(text, object_pairs_hook=_pairs_hook)
+
+def has_duplicate_keys(value):
+    if isinstance(value, dict):
+        return bool(getattr(value, "duplicates", ())) or any(has_duplicate_keys(v) for v in value.values())
+    if isinstance(value, list):
+        return any(has_duplicate_keys(v) for v in value)
+    return False
+
+LEGACY_EXPORT_KEYS = ("master_on", "scheduler_running", "fan", "saved_at")
+
+def document_kind(doc):
+    """'current' for a file this version writes, 'legacy' for an export from the version
+    before saved settings (no 'format', only chamber entries). Raises ValueError for a
+    file from a newer version or anything else."""
+    if not isinstance(doc, dict):
+        raise ValueError("the file does not hold a JSON object")
+    if "format" in doc:
+        fmt = doc["format"]
+        if isinstance(fmt, bool) or not isinstance(fmt, int) or fmt < 1:
+            raise ValueError(f"'format' must be a whole number, not {fmt!r}")
+        if fmt > SETTINGS_FORMAT:
+            raise ValueError(f"it was written by a newer version of the app (format {fmt}); "
+                             f"this version reads format {SETTINGS_FORMAT}")
+        return "current"
+    if any(key in doc for key in LEGACY_EXPORT_KEYS):
+        raise ValueError("it has app-wide settings but no 'format' number")
+    if doc and all(parse_chamber_key(key) is not None or
+                   (isinstance(key, str) and LEGACY_BOARD_KEY_PATTERN.fullmatch(key)) for key in doc):
+        return "legacy"
+    raise ValueError("it is not a SpecAC-HT settings file")
 
 def parse_settings_document(doc):
-    """Read a saved settings document. Raises ValueError if it is unusable as a
-    whole. Chambers with invalid data are left out and listed in 'problems'."""
-    if not isinstance(doc, dict): raise ValueError("the file does not hold a JSON object")
+    """Read a settings document in the current format. Raises ValueError if it is
+    unusable as a whole (wrong format, invalid app-wide switches). Chambers with
+    invalid data, repeated or misspelt chamber keys, and an invalid fan setting are
+    left out and listed in 'problems' (the fan then counts as not set)."""
+    if document_kind(doc) != "current":
+        raise ValueError("it is an export from the previous version; use Import to load it")
+    repeated = set(getattr(doc, "duplicates", ()))
+    if repeated.intersection(SETTINGS_GLOBAL_KEYS):
+        raise ValueError(f"app-wide settings appear more than once: {sorted(repeated.intersection(SETTINGS_GLOBAL_KEYS))}")
     master_on = doc.get("master_on", True)
     scheduler_running = doc.get("scheduler_running", False)
     if not isinstance(master_on, bool) or not isinstance(scheduler_running, bool):
         raise ValueError("master_on and scheduler_running must be true or false")
-    fan = doc.get("fan")
-    if fan is not None:
-        fan = parse_fan_settings(fan)
-    chambers, problems = {}, []
+    chambers, problems, fan = {}, [], None
+    if doc.get("fan") is not None:
+        try:
+            if has_duplicate_keys(doc["fan"]): raise ValueError("fan settings repeat a key")
+            fan = parse_fan_settings(doc["fan"])
+        except ValueError as e:
+            problems.append(f"fan: {e}; fans are left as they are")
     for key, cfg in doc.items():
         if key in SETTINGS_GLOBAL_KEYS: continue
-        match = CHAMBER_NUM_PATTERN.match(key)
-        if not match:
+        number = parse_chamber_key(key)
+        if number is None:
             problems.append(f"{key}: not a chamber"); continue
-        number = int(match.group(1))
+        if key in repeated or has_duplicate_keys(cfg):
+            problems.append(f"{key}: appears more than once or repeats a value; which one is meant is unknown"); continue
         if number >= TEMP_CHAMBER_START:
             problems.append(f"{key}: temporary ID, ignored"); continue
         try: chambers[number] = parse_chamber_settings(cfg)
@@ -284,21 +351,42 @@ def parse_settings_document(doc):
     return {"chambers": chambers, "master_on": master_on, "scheduler_running": scheduler_running,
             "fan": fan, "problems": problems}
 
-def parse_import_document(doc, mapped_chambers):
-    """Imports are all-or-nothing. Unlike startup, never silently skip a bad chamber."""
-    if not isinstance(doc, dict):
-        raise ValueError("Expected a settings object")
-    fan = parse_fan_settings(doc["fan"]) if "fan" in doc else None
-    # Older exports stored a copy of the common fan setting under each chamber.
+def _parse_import_legacy(doc, mapped_chambers):
+    """(Replaced in the legacy import step.) Older exports stored a copy of the common
+    fan setting under each chamber."""
+    fan = None
     for key, cfg in doc.items():
-        if key in SETTINGS_GLOBAL_KEYS:
-            continue
-        match = CHAMBER_NUM_PATTERN.fullmatch(key)
-        if not match or int(match[1]) not in mapped_chambers or key != f"chamber_{int(match[1])}":
+        number = parse_chamber_key(key)
+        if number is None or number not in mapped_chambers:
             raise ValueError(f"Unknown or unmapped chamber: {key}")
         if not isinstance(cfg, dict):
             raise ValueError(f"{key} must be a settings object")
         if "fan" in cfg:
+            local = parse_fan_settings(cfg["fan"])
+            if fan is not None and local != fan:
+                raise ValueError("Conflicting fan settings. The app uses one speed for all fans.")
+            fan = local
+    return fan
+
+def parse_import_document(doc, mapped_chambers):
+    """Imports are all-or-nothing. Unlike startup, never silently skip a bad chamber."""
+    kind = document_kind(doc)
+    if has_duplicate_keys(doc):
+        raise ValueError("The file repeats a key, so which value is meant is unknown")
+    if kind == "legacy":
+        fan = _parse_import_legacy(doc, mapped_chambers)
+        doc = dict(doc, format=SETTINGS_FORMAT)
+    else:
+        fan = parse_fan_settings(doc["fan"]) if "fan" in doc else None
+    for key, cfg in doc.items():
+        if key in SETTINGS_GLOBAL_KEYS:
+            continue
+        number = parse_chamber_key(key)
+        if number is None or number not in mapped_chambers:
+            raise ValueError(f"Unknown or unmapped chamber: {key}")
+        if not isinstance(cfg, dict):
+            raise ValueError(f"{key} must be a settings object")
+        if "fan" in cfg and kind == "current":
             local = parse_fan_settings(cfg["fan"])
             if fan is not None and local != fan:
                 raise ValueError("Conflicting fan settings. The app uses one speed for all fans.")
@@ -318,7 +406,7 @@ def parse_import_document(doc, mapped_chambers):
     if not parsed["chambers"] and fan is None and not {"master_on", "scheduler_running"}.intersection(doc):
         raise ValueError("No settings found")
     parsed["fan"] = fan
-    # An older export with no global switches must preserve the current ones.
+    # A file with no global switches must preserve the current ones.
     for key in ("master_on", "scheduler_running"):
         if key not in doc:
             parsed[key] = None
@@ -357,20 +445,24 @@ def save_settings_file(path, doc):
 
 def load_settings_file(path):
     """Returns (settings or None, problem text or None). A missing file is normal
-    on first start. An unreadable file is copied to <path>.bad for inspection and
-    None is returned, so the app starts with no instructions and sends nothing."""
+    on first start. A file that cannot be used as a whole (unreadable, wrong format,
+    an export from the previous version) is copied to <path>.bad and None is
+    returned: the app starts with no instructions and sends nothing, so every board
+    keeps running its own saved values."""
     if not os.path.exists(path): return None, None
     try:
-        with open(path, encoding="utf-8") as f: loaded = parse_settings_document(json.load(f))
+        with open(path, encoding="utf-8") as f: loaded = parse_settings_document(read_settings_text(f.read()))
     except (ValueError, OSError) as e:  # json.JSONDecodeError is a ValueError
         try: shutil.copy2(path, path + ".bad")
         except OSError: pass
-        return None, f"Saved settings could not be read ({e}). Nothing was sent; a copy is in {path}.bad"
+        return None, (f"Saved settings could not be read ({e}). Nothing was sent; boards keep their own "
+                      f"values and schedules are not running. A copy is in {path}.bad")
     problem = None
     if loaded["problems"]:
         try: shutil.copy2(path, path + ".bad")
         except OSError: pass
-        problem = "Some saved chambers were skipped: " + "; ".join(loaded["problems"])
+        problem = ("Some saved settings were skipped (their boards are left as they are): " +
+                   "; ".join(loaded["problems"]) + f". A copy is in {path}.bad")
     return loaded, problem
 # --- End Saved Settings File ---
 # --- End Chamber Settings Model ---
@@ -746,6 +838,8 @@ class LEDControlGUI:
         self.background_operations = {}
 
         self.status_var = tk.StringVar(value="Initializing...")
+        self.alert_var = tk.StringVar(value="")  # problems that need a person; stays until clicked
+        self.alerts = []
 
         # --- Initialize Core Data Structures ---
         self.boards = []
@@ -798,7 +892,7 @@ class LEDControlGUI:
         self.reconcile_timer = self.root.after(TIMINGS['reconcile'], self.reconcile_boards)
         self.scan_boards() # Start initial scan
         self.set_status("Ready.")
-        if load_problem: self.set_status(load_problem, is_error=True)
+        if load_problem: self.raise_alert(load_problem)
 
     def setup_styles(self):
         """Setup and cache TTK styles"""
@@ -923,6 +1017,12 @@ class LEDControlGUI:
         right_controls.grid(column=2, row=0, sticky="e")
         ttk.Button(right_controls, text="Scan", command=self.scan_boards, width=8).pack(side=tk.LEFT, padx=5) # Shorter text
         ttk.Button(right_controls, text="Apply All", command=self.apply_all_settings, width=10).pack(side=tk.LEFT, padx=5) # Shorter text
+        # Alerts: problems someone must look at. Unlike the status bar, they stay until clicked.
+        self.alert_label = tk.Label(top_control_frame, textvariable=self.alert_var, fg=self.cached_colors['error'],
+                                    font=self.cached_fonts['subheader_small'], anchor=tk.W, justify=tk.LEFT,
+                                    wraplength=1300, cursor="hand2")
+        self.alert_label.grid(column=0, row=1, columnspan=3, sticky="ew", pady=(4, 0))
+        self.alert_label.bind("<Button-1>", lambda _e: self.clear_alerts())
 
         # --- Boards Display Area ---
         boards_area_frame = ttk.Frame(main_frame)
@@ -1524,7 +1624,7 @@ class LEDControlGUI:
          """Background worker for reading the import file."""
          settings = None; error = None
          try:
-             with open(file_path, 'r') as f: settings = json.load(f)
+             with open(file_path, 'r', encoding='utf-8') as f: settings = read_settings_text(f.read())
              if not isinstance(settings, dict): raise ValueError("Invalid format")
          except FileNotFoundError: error = f"File not found: {os.path.basename(file_path)}"
          except json.JSONDecodeError as e: error = f"Invalid JSON: {e}"
@@ -1595,6 +1695,25 @@ class LEDControlGUI:
             self.toggle_scheduler()  # also saves the complete import
         else:
             self.save_settings()
+
+    def raise_alert(self, text):
+        """Show a problem that needs a person until someone clicks it away. Logged once."""
+        if text in self.alerts: return
+        log.error(f"ALERT: {text}")
+        self.alerts.append(text)
+        self._show_alerts()
+
+    def clear_alerts(self):
+        if self.alerts: log.info(f"Alerts dismissed by the operator: {len(self.alerts)}")
+        self.alerts = []
+        self._show_alerts()
+
+    def _show_alerts(self):
+        if not self.alerts:
+            self.alert_var.set(""); return
+        shown = self.alerts[-3:]
+        more = f" (+{len(self.alerts) - 3} earlier, see the log)" if len(self.alerts) > 3 else ""
+        self.alert_var.set("ATTENTION: " + "  |  ".join(shown) + more + "   [click to dismiss]")
 
     def set_status(self, message, is_error=False):
         """Update status bar using batched updates."""
