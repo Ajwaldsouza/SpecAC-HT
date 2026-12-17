@@ -466,6 +466,85 @@ class FanState(unittest.TestCase):
             app.set_fan_state("on", 0)
 
 
+class FakeEntry:
+    def __init__(self, text=""): self.text = text
+    def get(self): return self.text
+    def config(self, **kwargs): pass
+    def winfo_exists(self): return True
+
+
+class UnconfiguredChambers(unittest.TestCase):
+    """A chamber the app has no values for shows blank boxes and is never sent 0% by accident."""
+    def setUp(self):
+        from unittest.mock import Mock
+        gui.setup_logging(log_file=os.devnull)
+        gui.log.removeHandler(gui._log_handlers[0])
+        self.set_board = OfflineBoard()                         # chamber 7: has settings
+        self.new_board = OfflineBoard(); self.new_board.chamber_number = 8   # never set
+        app = gui.LEDControlGUI.__new__(gui.LEDControlGUI)
+        app.boards = [self.set_board, self.new_board]
+        app.chamber_settings = {7: gui.default_chamber_settings()}
+        app.master_on = True
+        app.cached_colors = gui.UI_COLORS
+        app.board_frames = []
+        app.save_settings = Mock(); app.set_status = Mock()
+        app.led_entries, app.channel_time_entries, app.channel_schedule_vars = {}, {}, {}
+        for i, chamber in enumerate((7, 8)):
+            for c in gui.LED_CHANNEL_NAMES:
+                app.led_entries[i, c] = FakeEntry("0" if chamber == 7 else "")
+                app.channel_time_entries[i, c, "on"] = FakeEntry("0800")
+                app.channel_time_entries[i, c, "off"] = FakeEntry("0000")
+                app.channel_schedule_vars[i, c] = FakeVar(False)
+        self.app = app
+
+    def sent(self, board):
+        board.drain(); return list(board.sent)
+
+    def test_blank_panel_of_a_chamber_not_set_stays_not_set(self):
+        outcome, _ = self.app.commit_screen_to_settings(1)
+        self.assertEqual(outcome, "not set")
+        self.assertNotIn(8, self.app.chamber_settings)
+
+    def test_partly_filled_panel_is_an_error(self):
+        self.app.led_entries[1, "RED"].text = "40"
+        outcome, message = self.app.commit_screen_to_settings(1)
+        self.assertEqual(outcome, "error"); self.assertIn("no value", message)
+        self.assertNotIn(8, self.app.chamber_settings)
+
+    def test_blank_is_never_read_as_zero(self):
+        self.app.led_entries[0, "RED"].text = ""
+        outcome, _ = self.app.commit_screen_to_settings(0)
+        self.assertEqual(outcome, "error")
+
+    def test_complete_panel_configures_the_chamber(self):
+        for c in gui.LED_CHANNEL_NAMES: self.app.led_entries[1, c].text = "0"
+        self.app.led_entries[1, "RED"].text = "40"
+        self.assertEqual(self.app.commit_screen_to_settings(1)[0], "ok")
+        self.assertEqual(self.app.chamber_settings[8]["intensity"]["RED"], 40)
+
+    def test_apply_all_leaves_a_chamber_not_set_alone(self):
+        self.app.apply_all_settings()
+        self.assertEqual(self.sent(self.new_board), [])
+        self.assertEqual(self.sent(self.set_board), ["SETALL 0 0 0 0 0 0"])
+        self.assertEqual(set(self.app.chamber_settings), {7})
+
+    def test_apply_all_with_lights_off_still_holds_every_chamber_dark(self):
+        self.app.master_on = False
+        self.app.apply_all_settings()
+        self.assertEqual(self.sent(self.new_board), ["SETALL 0 0 0 0 0 0"])
+        self.assertNotIn(8, self.app.chamber_settings)
+
+    def test_en_on_a_chamber_not_set_is_refused(self):
+        from unittest.mock import patch
+        self.app.channel_schedule_vars[1, "RED"].set(True)
+        with patch.object(gui.messagebox, "showwarning") as warn:
+            self.app.update_channel_schedule(1, "RED")
+        warn.assert_called_once()
+        self.assertFalse(self.app.channel_schedule_vars[1, "RED"].get())
+        self.assertEqual(self.sent(self.new_board), [])
+        self.assertNotIn(8, self.app.chamber_settings)
+
+
 class SchedulerRestart(unittest.TestCase):
     def test_restart_recalculates_even_when_window_matches_pre_stop_cache(self):
         from datetime import datetime

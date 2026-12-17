@@ -96,6 +96,7 @@ for _name in ("showerror", "showwarning", "showinfo"):
     setattr(appmod.messagebox, _name, _auto(_name, "ok"))
 appmod.messagebox.askokcancel = _auto("askokcancel", True)
 appmod.messagebox.askyesno = _auto("askyesno", True)
+appmod.messagebox.askyesnocancel = _auto("askyesnocancel", True)
 appmod.filedialog.asksaveasfilename = lambda **kwargs: EXPORT_FILE
 appmod.filedialog.askopenfilename = lambda **kwargs: EXPORT_FILE
 
@@ -263,6 +264,30 @@ def scenario():
     app.toggle_all_lights()
     ok = yield wait(lambda: sim_board(1).duties == duties(levels_1) and sim_board(2).duties == duties(levels_2), 10)
     check("3c All Lights ON restores the values", ok, sim.status())
+    yield wait(boards_idle, 10)
+    # Chambers 10 and 11 were never given values: they run their own saved values.
+    # Apply All and ticking En must not turn their blank panels into 0%.
+    sim.board(10).duties = [7] * 6; sim.board(11).duties = [9] * 6
+    before_10, before_11 = len(sim.board(10).commands), len(sim.board(11).commands)
+    set_entry(app.led_entries[index_of(1), "RED"], levels_1[2])  # nothing else changed
+    app.apply_all_settings()
+    yield wait(boards_idle, 10)
+    i11 = index_of(11)
+    set_entry(app.channel_time_entries[(i11, "BLUE", "on")], "0800")
+    set_entry(app.channel_time_entries[(i11, "BLUE", "off")], "2000")
+    app.channel_schedule_vars[(i11, "BLUE")].set(True)
+    warned = len([d for d in dialogs if d[0] == "showwarning"])
+    app.update_channel_schedule(i11, "BLUE")
+    yield pause(0.5); yield wait(boards_idle, 10)
+    check("3d Apply All and En leave chambers that were never set alone (blank, not 0)",
+          sim.board(10).duties == [7] * 6 and sim.board(11).duties == [9] * 6
+          and len(sim.board(10).commands) == before_10 and len(sim.board(11).commands) == before_11
+          and 10 not in app.chamber_settings and 11 not in app.chamber_settings
+          and ui_levels(10) == [""] * 6 and not app.channel_schedule_vars[(i11, "BLUE")].get()
+          and len([d for d in dialogs if d[0] == "showwarning"]) == warned + 1
+          and "(not set)" in app.board_frames[index_of(10)].cget("text")
+          and "(not set)" not in app.board_frames[index_of(1)].cget("text"),
+          f"10: {sim.board(10).duties}, 11: {sim.board(11).duties}, screen 10 {ui_levels(10)}")
 
     # 4. Schedules: chamber 2 RED 08:00-20:00, BLUE overnight 20:00-08:00
     set_clock("07:59")
@@ -537,11 +562,13 @@ def scenario():
           off_ok and sim.board(UNMAPPED).duties == [5] * 6 and len(sim.board(UNMAPPED).commands) == sent_unmapped,
           f"off ok {off_ok}; unmapped board now {sim.board(UNMAPPED).duties}")
     saved = read_saved()
-    check("14a every applied change is saved; unmapped boards are left out; no temporary file left",
+    check("14a every applied change is saved; chambers never given values and unmapped boards are left out",
           saved is not None
           and all(saved.get(f"chamber_{c}", {}).get("intensity") == app.chamber_settings[c]["intensity"]
                   and saved[f"chamber_{c}"]["schedule"] == app.chamber_settings[c]["schedule"] for c in (1, 2, 3))
-          and {k for k in saved if k.startswith("chamber_")} == {f"chamber_{c}" for c in MAPPED}
+          and {k for k in saved if k.startswith("chamber_")}
+              == {f"chamber_{c}" for c in app.chamber_settings if c < appmod.TEMP_CHAMBER_START}
+          and "chamber_10" not in saved
           and saved.get("master_on") is True and saved.get("fan") is not None
           and not os.path.exists(appmod.SETTINGS_FILE + ".tmp"),
           json.dumps(saved)[:300])

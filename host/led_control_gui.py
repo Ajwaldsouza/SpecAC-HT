@@ -1204,6 +1204,7 @@ class LEDControlGUI:
             serial_num = board.serial_number
             if chamber_num is not None: self.chamber_to_board_idx[chamber_num] = i
             if serial_num is not None: self.serial_to_board_idx[serial_num] = i
+            configured = chamber_num in self.chamber_settings
             shown = self.chamber_settings.get(chamber_num) or default_chamber_settings()  # what the screen starts with
 
             page_id = i // boards_per_page
@@ -1219,8 +1220,7 @@ class LEDControlGUI:
             row_in_page = (i % boards_per_page) // cols_per_page
             col_in_page = (i % boards_per_page) % cols_per_page
 
-            frame_text = f"Chamber {chamber_num}" if chamber_num else f"Board {i+1}" # Simplified text
-            board_frame = ttk.LabelFrame(page_frame, text=frame_text, padding=frame_pad)
+            board_frame = ttk.LabelFrame(page_frame, text=self.panel_title(board, i), padding=frame_pad)
             board_frame.grid(row=row_in_page, column=col_in_page, padx=pad, pady=pad, sticky="nsew")
             self.board_frames.append(board_frame)
             board_frame.columnconfigure(0, weight=1)
@@ -1235,7 +1235,8 @@ class LEDControlGUI:
                 color_bg = LED_COLORS.get(channel_name, "#CCCCCC")
                 tk.Frame(channel_frame, width=15, height=15, relief=tk.SUNKEN, borderwidth=1, bg=color_bg).grid(column=0, row=0, padx=(0, 5), sticky=tk.W)
                 ttk.Label(channel_frame, text=f"{channel_name}:", width=8, anchor=tk.W).grid(column=1, row=0, sticky=tk.W)
-                value_var = tk.StringVar(value=str(shown["intensity"][channel_name]))
+                # Blank, not 0, for a chamber this app has no values for: its board keeps its own.
+                value_var = tk.StringVar(value=str(shown["intensity"][channel_name]) if configured else "")
                 entry = ttk.Entry(channel_frame, width=entry_width, textvariable=value_var, validate='key', validatecommand=validate_percent_cmd, font=font_normal)
                 entry.grid(column=2, row=0, sticky=tk.W, padx=2)
                 self.led_entries[(i, channel_name)] = entry
@@ -1272,7 +1273,8 @@ class LEDControlGUI:
             apply_button.grid(row=NUM_LED_CHANNELS, column=0, pady=(8, 4), sticky="ew")
 
             # Communication status line (updated as commands complete)
-            status_label = ttk.Label(board_frame, text="No commands sent yet", font=font_small, anchor=tk.W)
+            status_label = ttk.Label(board_frame, text="No commands sent yet" if configured else "Not set: board keeps its own values",
+                                     font=font_small, anchor=tk.W)
             status_label.grid(row=NUM_LED_CHANNELS + 1, column=0, sticky="ew")
             self.board_status_labels[i] = status_label
             if not board.present:
@@ -1281,6 +1283,14 @@ class LEDControlGUI:
         # --- Finalize ---
         self.current_page = 0
         self.update_page_display()
+
+    def panel_title(self, board, idx):
+        name = f"Chamber {board.chamber_number}" if board.chamber_number else f"Board {idx + 1}"
+        return name if board.chamber_number in self.chamber_settings else name + " (not set)"
+
+    def refresh_panel_title(self, idx):
+        try: self.board_frames[idx].config(text=self.panel_title(self.boards[idx], idx))
+        except (IndexError, tk.TclError): pass
 
     def toggle_all_lights(self):
         """Toggle all lights on or off on all boards using master control."""
@@ -1476,11 +1486,20 @@ class LEDControlGUI:
 
     def apply_all_settings(self):
         """Apply All button: commit every chamber's screen values, then send them.
-        A chamber with an invalid entry keeps its previous settings and is reported."""
+        A chamber with an invalid entry keeps its previous settings and is reported.
+        A chamber that is not set and still blank on screen stays not set: nothing is
+        sent to it (unless All Lights OFF holds every chamber dark)."""
         if not self.boards: messagebox.showwarning("No Boards", "No boards available."); return
-        problems = [p for p in (self.commit_screen_to_settings(i) for i in range(len(self.boards))) if p]
-        self.apply_settings_to_multiple_boards(range(len(self.boards)))
+        problems, not_set = [], []
+        for i, board in enumerate(self.boards):
+            outcome, message = self.commit_screen_to_settings(i)
+            if outcome == "error": problems.append(message)
+            elif outcome == "not set": not_set.append(str(board.chamber_number or i + 1))
+        self.restore_light_outputs()
         self.save_settings()
+        if not_set:
+            log.info(f"Apply All left chambers {', '.join(not_set)} alone: not set")
+            self.set_status(f"Applied. Not set, left alone: chambers {', '.join(not_set)}")
         if problems:
             messagebox.showerror("Some chambers not updated",
                                  "\n".join(problems) + "\n\nTimes must be four digits (HHMM). These chambers keep their previous settings.")
@@ -1500,8 +1519,10 @@ class LEDControlGUI:
     def apply_board_settings(self, board_idx):
         """Apply button: commit this chamber's screen values, then send them."""
         if board_idx >= len(self.boards): messagebox.showerror("Error", f"Invalid board index: {board_idx}"); return
-        problem = self.commit_screen_to_settings(board_idx)
-        if problem:
+        outcome, problem = self.commit_screen_to_settings(board_idx)
+        if outcome == "not set":
+            messagebox.showerror("Cannot apply", problem); return
+        if outcome == "error":
             messagebox.showerror("Cannot apply", problem + "\n\nTimes must be four digits (HHMM). Nothing was sent.")
             return
         chamber = self.boards[board_idx].chamber_number or (board_idx + 1)
@@ -1511,48 +1532,64 @@ class LEDControlGUI:
 
     def commit_screen_to_settings(self, board_idx):
         """Copy one chamber's intensities, schedule times and En boxes from the screen
-        into its applied settings. Returns an error text, or None on success.
-        On error nothing is changed."""
+        into its applied settings. Returns (outcome, message): ("ok", None),
+        ("not set", text) for a chamber with no settings whose intensities are all
+        blank (it stays not set), or ("error", text). On "not set" or "error" nothing
+        is changed. A blank intensity is never read as 0."""
         chamber = self.boards[board_idx].chamber_number
-        intensity, schedule, problems = {}, {}, []
+        configured = chamber in self.chamber_settings
+        intensity, schedule, problems, blank = {}, {}, [], []
         for channel in LED_CHANNEL_NAMES:
             entry = self.led_entries.get((board_idx, channel))
             on_entry = self.channel_time_entries.get((board_idx, channel, "on"))
             off_entry = self.channel_time_entries.get((board_idx, channel, "off"))
             enabled_var = self.channel_schedule_vars.get((board_idx, channel))
             if not (entry and on_entry and off_entry and enabled_var):
-                return f"Chamber {chamber}: its controls are not on screen"
+                return "error", f"Chamber {chamber}: its controls are not on screen"
             text = entry.get().strip()
-            try: percent = int(text or 0)
-            except ValueError: percent = -1
-            if not 0 <= percent <= 100:
-                problems.append(f"{channel} intensity '{text}'")
+            if text == "":
+                blank.append(channel)
+            else:
+                try: percent = int(text)
+                except ValueError: percent = -1
+                if not 0 <= percent <= 100:
+                    problems.append(f"{channel} intensity '{text}'")
+                intensity[channel] = percent
             on_text, off_text = on_entry.get().strip(), off_entry.get().strip()
             if not (TIME_PATTERN.match(on_text) and TIME_PATTERN.match(off_text)):
                 problems.append(f"{channel} times '{on_text}'-'{off_text}'")
                 continue
-            intensity[channel] = percent
             schedule[channel] = {"on_time": f"{on_text[:2]}:{on_text[2:]}", "off_time": f"{off_text[:2]}:{off_text[2:]}",
                                  "enabled": bool(enabled_var.get())}
+        if not configured and len(blank) == NUM_LED_CHANNELS:
+            return "not set", (f"Chamber {chamber} has no values yet, so its board keeps its own. "
+                               "Enter all six intensities (0 for off), then Apply.")
+        if blank:
+            problems.append("no value for " + ", ".join(blank))
         if problems:
-            return f"Chamber {chamber}: invalid " + ", ".join(problems)
+            return "error", f"Chamber {chamber}: invalid " + ", ".join(problems)
         self.chamber_settings[chamber] = {"intensity": intensity, "schedule": schedule}
         for channel in LED_CHANNEL_NAMES:
             self.refresh_edit_colours(board_idx, channel)
-        return None
+        self.refresh_panel_title(board_idx)
+        return "ok", None
 
     def refresh_edit_colours(self, board_idx, channel):
         """Colour one channel's entries: red for an invalid time, the pending colour
         for an edit that differs from the applied settings, normal otherwise."""
         if not 0 <= board_idx < len(self.boards): return
+        configured = self.boards[board_idx].chamber_number in self.chamber_settings
         settings = self.chamber_settings.get(self.boards[board_idx].chamber_number) or default_chamber_settings()
         normal, pending, error = self.cached_colors['normal'], self.cached_colors['pending'], self.cached_colors['error']
         try:
             entry = self.led_entries.get((board_idx, channel))
             if entry and entry.winfo_exists():
                 text = entry.get().strip()
-                try: changed = int(text or 0) != settings["intensity"][channel]
-                except ValueError: changed = True
+                if not configured:
+                    changed = text != ""  # anything typed into a chamber that is not set is pending
+                else:
+                    try: changed = int(text) != settings["intensity"][channel]
+                    except ValueError: changed = True
                 entry.config(foreground=pending if changed else normal)
             on_entry = self.channel_time_entries.get((board_idx, channel, "on"))
             off_entry = self.channel_time_entries.get((board_idx, channel, "off"))
@@ -1759,6 +1796,7 @@ class LEDControlGUI:
                 self.last_schedule_state.pop((idx, channel), None)
                 self.channel_schedule_frames[idx, channel].config(style="ScheduleBase.TFrame")
                 self.refresh_edit_colours(idx, channel)
+            self.refresh_panel_title(idx)
 
         if master is not None and master != self.master_on:
             self.master_on = master
@@ -1819,9 +1857,16 @@ class LEDControlGUI:
         """En checkbox: commit this channel's schedule (times and En) and send the
         chamber's applied settings. Other unapplied edits stay unapplied."""
         if board_idx >= len(self.boards): return
-        settings = self.chamber_settings.setdefault(self.boards[board_idx].chamber_number, default_chamber_settings())
-        sched_info = settings["schedule"][channel_name]
         sched_var = self.channel_schedule_vars.get((board_idx, channel_name))
+        settings = self.chamber_settings.get(self.boards[board_idx].chamber_number)
+        if settings is None:
+            # Committing only this schedule would set the other channels to 0.
+            if sched_var: sched_var.set(False)
+            chamber = self.boards[board_idx].chamber_number or (board_idx + 1)
+            messagebox.showwarning("Chamber not set", f"Chamber {chamber} has no applied values yet, so its board keeps "
+                                   "its own. Enter all six intensities and press Apply first, then tick En.")
+            return
+        sched_info = settings["schedule"][channel_name]
         on_entry = self.channel_time_entries.get((board_idx, channel_name, "on"))
         off_entry = self.channel_time_entries.get((board_idx, channel_name, "off"))
         if not sched_var: log.error(f"Error: Checkbox var missing {board_idx}-{channel_name}"); return
