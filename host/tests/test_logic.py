@@ -671,14 +671,51 @@ class SettingsValidation(unittest.TestCase):
 
 
 class ImportSettings(unittest.TestCase):
-    def test_legacy_export_leaves_missing_switches_unchanged(self):
+    def test_legacy_export_changes_no_switch_and_ignores_fans(self):
         cfg = gui.default_chamber_settings()
         cfg["fan"] = {"enabled": False, "speed": 65}
         loaded = gui.parse_import_document({"chamber_1": cfg}, {1, 2})
-        self.assertEqual(loaded["fan"], cfg["fan"])
+        self.assertTrue(loaded["legacy"])
+        self.assertIsNone(loaded["fan"])
         self.assertIsNone(loaded["master_on"])
         self.assertIsNone(loaded["scheduler_running"])
         self.assertEqual(set(loaded["chambers"]), {1})
+        self.assertEqual(loaded["all_zero"], [1])
+        self.assertIn("ignored", loaded["fan_note"])
+
+    def test_genuine_old_exports(self):
+        fixtures = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fixtures")
+        def load(name, mapped=range(1, 17)):
+            with open(os.path.join(fixtures, name), encoding="utf-8") as f:
+                return gui.parse_import_document(gui.read_settings_text(f.read()), set(mapped))
+        for name in ("legacy_export_no_fan_action.json", "legacy_export_mixed_fans.json"):
+            loaded = load(name)
+            self.assertTrue(loaded["legacy"]); self.assertIsNone(loaded["fan"])
+            self.assertEqual(set(loaded["chambers"]), set(range(1, 17)), name)
+        with_temp = load("legacy_export_with_unmapped.json")
+        self.assertEqual(set(with_temp["chambers"]), set(range(1, 17)))
+        self.assertEqual(len(with_temp["skipped"]), 1); self.assertIn("chamber_1000", with_temp["skipped"][0])
+        partial = load("legacy_export_no_fan_action.json", mapped=(1, 2))
+        self.assertEqual(set(partial["chambers"]), {1, 2}); self.assertEqual(len(partial["skipped"]), 14)
+
+    def test_old_export_content_is_still_checked_strictly(self):
+        good = gui.default_chamber_settings()
+        bad = gui.default_chamber_settings(); bad["intensity"]["RED"] = 101
+        with self.assertRaises(ValueError):
+            gui.parse_import_document({"chamber_1": good, "chamber_2": bad}, {1, 2})
+        late = gui.default_chamber_settings(); late["schedule"]["RED"]["on_time"] = "8:00"
+        with self.assertRaises(ValueError):
+            gui.parse_import_document({"chamber_1": late}, {1})
+        with self.assertRaises(ValueError):  # nothing usable
+            gui.parse_import_document({"chamber_9": good}, {1})
+        with self.assertRaises(ValueError):  # repeated key
+            gui.parse_import_document(gui.read_settings_text(
+                '{"chamber_1": %s, "chamber_1": %s}' % (gui.json.dumps(good), gui.json.dumps(good))), {1})
+
+    def test_old_export_fans_all_on_at_one_speed_are_reported_not_used(self):
+        cfg = gui.default_chamber_settings(); cfg["fan"] = {"enabled": True, "speed": 70}
+        loaded = gui.parse_import_document({"chamber_1": cfg, "chamber_2": cfg}, {1, 2})
+        self.assertIsNone(loaded["fan"]); self.assertIn("70%", loaded["fan_note"])
 
     def test_inconsistent_or_invalid_fan_settings_are_rejected(self):
         cfg = gui.default_chamber_settings()
@@ -686,16 +723,16 @@ class ImportSettings(unittest.TestCase):
         for other in ({"enabled": False, "speed": 65}, {"enabled": True, "speed": 101},
                       {"enabled": 1, "speed": 65}, None):
             with self.assertRaises(ValueError):
-                gui.parse_import_document({"chamber_1": cfg, "fan": other}, {1})
+                gui.parse_import_document({"format": 1, "chamber_1": cfg, "fan": other}, {1})
 
     def test_invalid_chambers_cannot_be_silently_remapped_or_skipped(self):
         cfg = gui.default_chamber_settings()
         for key in ("chamber_2", "chamber_1backup", "chamber_01", "chamber_1000"):
             with self.assertRaises(ValueError):
-                gui.parse_import_document({"chamber_1": cfg, key: cfg}, {1, 1000})
+                gui.parse_import_document({"format": 1, "chamber_1": cfg, key: cfg}, {1, 1000})
         cfg["schedule"]["RED"]["on_time"] = "8:00"
         with self.assertRaises(ValueError):
-            gui.parse_import_document({"chamber_1": cfg}, {1})
+            gui.parse_import_document({"format": 1, "chamber_1": cfg}, {1})
 
     def test_global_only_snapshot_is_valid(self):
         doc = gui.build_settings_document({}, False, True, {"enabled": False, "speed": 60})
@@ -704,6 +741,26 @@ class ImportSettings(unittest.TestCase):
         self.assertFalse(settings["master_on"])
         self.assertTrue(settings["scheduler_running"])
         self.assertEqual(settings["fan"], doc["fan"])
+
+
+class LegacyReport(unittest.TestCase):
+    def test_report_shows_current_state_and_next_change(self):
+        import json, subprocess, tempfile
+        cfg = gui.default_chamber_settings()
+        cfg["intensity"]["RED"] = 40
+        cfg["schedule"]["RED"] = {"on_time": "06:00", "off_time": "20:00", "enabled": True}
+        tool = os.path.join(gui.PROJECT_ROOT, "tools", "legacy_report.py")
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "old.json")
+            with open(path, "w") as f: json.dump({"chamber_1": cfg, "chamber_1000": cfg}, f)
+            mapping = os.path.join(d, "map.txt")
+            with open(mapping, "w") as f: f.write("1:ABC\n2:DEF\n")
+            out = subprocess.run([sys.executable, "-B", tool, path, "--time", "19:30", "--mapping", mapping],
+                                 capture_output=True, text=True, check=True).stdout
+        self.assertIn("RED       40%  schedule 06:00-20:00     now ON", out)
+        self.assertIn("next change: RED off at 20:00 (in 0 h 30 min)", out)
+        self.assertIn("skipped chamber_1000", out)
+        self.assertIn("not in the export (these panels stay 'not set'): chambers 2", out)
 
 
 class SettingsFile(unittest.TestCase):

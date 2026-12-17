@@ -350,7 +350,7 @@ def scenario():
     # An import must not commit a different chamber's pending edit.
     one = appmod.default_chamber_settings()
     one["intensity"]["RED"] = 50
-    partial = {"chamber_1": one}
+    partial = {"format": 1, "chamber_1": one}
     set_entry(app.led_entries[index_of(2), "RED"], 99)
     before = len(sim_board(2).commands)
     app._apply_imported_settings_to_ui(partial, "one.json")
@@ -390,6 +390,36 @@ def scenario():
     check("6g export and import restore applied global and chamber settings",
           ok and app.master_on and all(sim_board(c).fan == 40 for c in MAPPED)
           and ui_levels(2)[2] == str(levels_2[2]))
+
+    # 6h. An export from the previous version (ea6ef60) only fills the editors: nothing is
+    # sent, saved or switched until Apply, and its fan entries and temporary IDs are not used.
+    legacy_path = os.path.join(ROOT, "host", "tests", "fixtures", "legacy_export_with_unmapped.json")
+    with open(legacy_path, encoding="utf-8") as f:
+        legacy = appmod.read_settings_text(f.read())
+    yield wait(boards_idle)
+    before, saved_before = total_commands(), read_saved()
+    asked = len([d for d in dialogs if d[0] == "askyesno"])
+    app._apply_imported_settings_to_ui(legacy, legacy_path)
+    yield pause(1.0)
+    question = [d for d in dialogs if d[0] == "askyesno"][asked:]
+    pending = appmod.UI_COLORS["pending"]
+    copies = os.listdir(os.path.join(appmod.DATA_DIR, "imports")) if os.path.isdir(os.path.join(appmod.DATA_DIR, "imports")) else []
+    check("6h old export fills the editors only: nothing sent or saved, fans, master and scheduler unchanged",
+          total_commands() == before and read_saved() == saved_before
+          and ui_levels(1) == [str(legacy["chamber_1"]["intensity"][c]) for c in CHANNELS]
+          and str(app.led_entries[index_of(1), "RED"].cget("foreground")) == pending
+          and app.fans_on and app.fan_on_speed == 40 and app.master_on
+          and len(question) == 1 and "chamber_1000" in question[0][1][1] and "not changed" in question[0][1][1]
+          and any(n.endswith("legacy_export_with_unmapped.json") for n in copies),
+          f"commands {total_commands() - before}, chamber 1 shows {ui_levels(1)}, copies {copies}")
+    for idx, board in enumerate(app.boards):  # put the screen back as it was for the later checks
+        if board.chamber_number in app.chamber_settings:
+            app.fill_panel(idx, app.chamber_settings[board.chamber_number])
+        else:
+            for c in CHANNELS:
+                set_entry(app.led_entries[idx, c], "")
+                app.channel_schedule_vars[(idx, c)].set(False)
+                app.refresh_edit_colours(idx, c)
 
     # 7. Rescan
     before = [list(b.duties) for b in sim.boards]

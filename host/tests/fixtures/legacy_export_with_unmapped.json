@@ -1,0 +1,784 @@
+{
+    "chamber_1": {
+        "fan": {
+            "enabled": false,
+            "speed": 0
+        },
+        "intensity": {
+            "BLUE": 0,
+            "FAR_RED": 0,
+            "GREEN": 0,
+            "RED": 40,
+            "UV": 0,
+            "WHITE": 0
+        },
+        "schedule": {
+            "BLUE": {
+                "enabled": false,
+                "off_time": "00:00",
+                "on_time": "08:00"
+            },
+            "FAR_RED": {
+                "enabled": false,
+                "off_time": "00:00",
+                "on_time": "08:00"
+            },
+            "GREEN": {
+                "enabled": false,
+                "off_time": "00:00",
+                "on_time": "08:00"
+            },
+            "RED": {
+                "enabled": false,
+                "off_time": "00:00",
+                "on_time": "08:00"
+            },
+            "UV": {
+                "enabled": false,
+                "off_time": "00:00",
+                "on_time": "08:00"
+            },
+            "WHITE": {
+                "enabled": false,
+                "off_time": "00:00",
+                "on_time": "08:00"
+            }
+        }
+    },
+    "chamber_10": {
+        "fan": {
+            "enabled": false,
+            "speed": 0
+        },
+        "intensity": {
+            "BLUE": 0,
+            "FAR_RED": 0,
+            "GREEN": 0,
+            "RED": 0,
+            "UV": 0,
+            "WHITE": 0
+        },
+        "schedule": {
+            "BLUE": {
+                "enabled": false,
+                "off_time": "00:00",
+                "on_time": "08:00"
+            },
+            "FAR_RED": {
+                "enabled": false,
+                "off_time": "00:00",
+                "on_time": "08:00"
+            },
+            "GREEN": {
+                "enabled": false,
+                "off_time": "00:00",
+                "on_time": "08:00"
+            },
+            "RED": {
+                "enabled": false,
+                "off_time": "00:00",
+                "on_time": "08:00"
+            },
+            "UV": {
+                "enabled": false,
+                "off_time": "00:00",
+                "on_time": "08:00"
+            },
+            "WHITE": {
+                "enabled": false,
+                "off_time": "00:00",
+                "on_time": "08:00"
+            }
+        }
+    },
+    "chamber_1000": {
+        "fan": {
+            "enabled": false,
+            "speed": 0
+        },
+        "intensity": {
+            "BLUE": 0,
+            "FAR_RED": 0,
+            "GREEN": 0,
+            "RED": 0,
+            "UV": 0,
+            "WHITE": 0
+        },
+        "schedule": {
+            "BLUE": {
+                "enabled": false,
+                "off_time": "00:00",
+                "on_time": "08:00"
+            },
+            "FAR_RED": {
+                "enabled": false,
+                "off_time": "00:00",
+                "on_time": "08:00"
+            },
+            "GREEN": {
+                "enabled": false,
+                "off_time": "00:00",
+                "on_time": "08:00"
+            },
+            "RED": {
+                "enabled": false,
+                "off_time": "00:00",
+                "on_time": "08:00"
+            },
+            "UV": {
+                "enabled": false,
+                "off_time": "00:00",
+                "on_time": "08:00"
+            },
+            "WHITE": {
+                "enabled": false,
+                "off_time": "00:00",
+                "on_time": "08:00"
+            }
+        }
+    },
+    "chamber_11": {
+        "fan": {
+            "enabled": false,
+            "speed": 0
+        },
+        "intensity": {
+            "BLUE": 0,
+            "FAR_RED": 0,
+            "GREEN": 0,
+            "RED": 0,
+            "UV": 0,
+            "WHITE": 0
+        },
+        "schedule": {
+            "BLUE": {
+                "enabled": false,
+                "off_time": "00:00",
+                "on_time": "08:00"
+            },
+            "FAR_RED": {
+                "enabled": false,
+                "off_time": "00:00",
+                "on_time": "08:00"
+            },
+            "GREEN": {
+                "enabled": false,
+                "off_time": "00:00",
+                "on_time": "08:00"
+            },
+            "RED": {
+                "enabled": false,
+                "off_time": "00:00",
+                "on_time": "08:00"
+            },
+            "UV": {
+                "enabled": false,
+                "off_time": "00:00",
+                "on_time": "08:00"
+            },
+            "WHITE": {
+                "enabled": false,
+                "off_time": "00:00",
+                "on_time": "08:00"
+            }
+        }
+    },
+    "chamber_12": {
+        "fan": {
+            "enabled": false,
+            "speed": 0
+        },
+        "intensity": {
+            "BLUE": 0,
+            "FAR_RED": 0,
+            "GREEN": 0,
+            "RED": 0,
+            "UV": 0,
+            "WHITE": 0
+        },
+        "schedule": {
+            "BLUE": {
+                "enabled": false,
+                "off_time": "00:00",
+                "on_time": "08:00"
+            },
+            "FAR_RED": {
+                "enabled": false,
+                "off_time": "00:00",
+                "on_time": "08:00"
+            },
+            "GREEN": {
+                "enabled": false,
+                "off_time": "00:00",
+                "on_time": "08:00"
+            },
+            "RED": {
+                "enabled": false,
+                "off_time": "00:00",
+                "on_time": "08:00"
+            },
+            "UV": {
+                "enabled": false,
+                "off_time": "00:00",
+                "on_time": "08:00"
+            },
+            "WHITE": {
+                "enabled": false,
+                "off_time": "00:00",
+                "on_time": "08:00"
+            }
+        }
+    },
+    "chamber_13": {
+        "fan": {
+            "enabled": false,
+            "speed": 0
+        },
+        "intensity": {
+            "BLUE": 0,
+            "FAR_RED": 0,
+            "GREEN": 0,
+            "RED": 0,
+            "UV": 0,
+            "WHITE": 0
+        },
+        "schedule": {
+            "BLUE": {
+                "enabled": false,
+                "off_time": "00:00",
+                "on_time": "08:00"
+            },
+            "FAR_RED": {
+                "enabled": false,
+                "off_time": "00:00",
+                "on_time": "08:00"
+            },
+            "GREEN": {
+                "enabled": false,
+                "off_time": "00:00",
+                "on_time": "08:00"
+            },
+            "RED": {
+                "enabled": false,
+                "off_time": "00:00",
+                "on_time": "08:00"
+            },
+            "UV": {
+                "enabled": false,
+                "off_time": "00:00",
+                "on_time": "08:00"
+            },
+            "WHITE": {
+                "enabled": false,
+                "off_time": "00:00",
+                "on_time": "08:00"
+            }
+        }
+    },
+    "chamber_14": {
+        "fan": {
+            "enabled": false,
+            "speed": 0
+        },
+        "intensity": {
+            "BLUE": 0,
+            "FAR_RED": 0,
+            "GREEN": 0,
+            "RED": 0,
+            "UV": 0,
+            "WHITE": 0
+        },
+        "schedule": {
+            "BLUE": {
+                "enabled": false,
+                "off_time": "00:00",
+                "on_time": "08:00"
+            },
+            "FAR_RED": {
+                "enabled": false,
+                "off_time": "00:00",
+                "on_time": "08:00"
+            },
+            "GREEN": {
+                "enabled": false,
+                "off_time": "00:00",
+                "on_time": "08:00"
+            },
+            "RED": {
+                "enabled": false,
+                "off_time": "00:00",
+                "on_time": "08:00"
+            },
+            "UV": {
+                "enabled": false,
+                "off_time": "00:00",
+                "on_time": "08:00"
+            },
+            "WHITE": {
+                "enabled": false,
+                "off_time": "00:00",
+                "on_time": "08:00"
+            }
+        }
+    },
+    "chamber_15": {
+        "fan": {
+            "enabled": false,
+            "speed": 0
+        },
+        "intensity": {
+            "BLUE": 0,
+            "FAR_RED": 0,
+            "GREEN": 0,
+            "RED": 0,
+            "UV": 0,
+            "WHITE": 0
+        },
+        "schedule": {
+            "BLUE": {
+                "enabled": false,
+                "off_time": "00:00",
+                "on_time": "08:00"
+            },
+            "FAR_RED": {
+                "enabled": false,
+                "off_time": "00:00",
+                "on_time": "08:00"
+            },
+            "GREEN": {
+                "enabled": false,
+                "off_time": "00:00",
+                "on_time": "08:00"
+            },
+            "RED": {
+                "enabled": false,
+                "off_time": "00:00",
+                "on_time": "08:00"
+            },
+            "UV": {
+                "enabled": false,
+                "off_time": "00:00",
+                "on_time": "08:00"
+            },
+            "WHITE": {
+                "enabled": false,
+                "off_time": "00:00",
+                "on_time": "08:00"
+            }
+        }
+    },
+    "chamber_16": {
+        "fan": {
+            "enabled": false,
+            "speed": 0
+        },
+        "intensity": {
+            "BLUE": 0,
+            "FAR_RED": 0,
+            "GREEN": 0,
+            "RED": 0,
+            "UV": 0,
+            "WHITE": 0
+        },
+        "schedule": {
+            "BLUE": {
+                "enabled": false,
+                "off_time": "00:00",
+                "on_time": "08:00"
+            },
+            "FAR_RED": {
+                "enabled": false,
+                "off_time": "00:00",
+                "on_time": "08:00"
+            },
+            "GREEN": {
+                "enabled": false,
+                "off_time": "00:00",
+                "on_time": "08:00"
+            },
+            "RED": {
+                "enabled": false,
+                "off_time": "00:00",
+                "on_time": "08:00"
+            },
+            "UV": {
+                "enabled": false,
+                "off_time": "00:00",
+                "on_time": "08:00"
+            },
+            "WHITE": {
+                "enabled": false,
+                "off_time": "00:00",
+                "on_time": "08:00"
+            }
+        }
+    },
+    "chamber_2": {
+        "fan": {
+            "enabled": false,
+            "speed": 0
+        },
+        "intensity": {
+            "BLUE": 0,
+            "FAR_RED": 0,
+            "GREEN": 0,
+            "RED": 0,
+            "UV": 0,
+            "WHITE": 0
+        },
+        "schedule": {
+            "BLUE": {
+                "enabled": false,
+                "off_time": "00:00",
+                "on_time": "08:00"
+            },
+            "FAR_RED": {
+                "enabled": false,
+                "off_time": "00:00",
+                "on_time": "08:00"
+            },
+            "GREEN": {
+                "enabled": false,
+                "off_time": "00:00",
+                "on_time": "08:00"
+            },
+            "RED": {
+                "enabled": false,
+                "off_time": "00:00",
+                "on_time": "08:00"
+            },
+            "UV": {
+                "enabled": false,
+                "off_time": "00:00",
+                "on_time": "08:00"
+            },
+            "WHITE": {
+                "enabled": false,
+                "off_time": "00:00",
+                "on_time": "08:00"
+            }
+        }
+    },
+    "chamber_3": {
+        "fan": {
+            "enabled": false,
+            "speed": 0
+        },
+        "intensity": {
+            "BLUE": 0,
+            "FAR_RED": 0,
+            "GREEN": 0,
+            "RED": 0,
+            "UV": 0,
+            "WHITE": 0
+        },
+        "schedule": {
+            "BLUE": {
+                "enabled": false,
+                "off_time": "00:00",
+                "on_time": "08:00"
+            },
+            "FAR_RED": {
+                "enabled": false,
+                "off_time": "00:00",
+                "on_time": "08:00"
+            },
+            "GREEN": {
+                "enabled": false,
+                "off_time": "00:00",
+                "on_time": "08:00"
+            },
+            "RED": {
+                "enabled": false,
+                "off_time": "00:00",
+                "on_time": "08:00"
+            },
+            "UV": {
+                "enabled": false,
+                "off_time": "00:00",
+                "on_time": "08:00"
+            },
+            "WHITE": {
+                "enabled": false,
+                "off_time": "00:00",
+                "on_time": "08:00"
+            }
+        }
+    },
+    "chamber_4": {
+        "fan": {
+            "enabled": false,
+            "speed": 0
+        },
+        "intensity": {
+            "BLUE": 0,
+            "FAR_RED": 0,
+            "GREEN": 0,
+            "RED": 0,
+            "UV": 0,
+            "WHITE": 0
+        },
+        "schedule": {
+            "BLUE": {
+                "enabled": false,
+                "off_time": "00:00",
+                "on_time": "08:00"
+            },
+            "FAR_RED": {
+                "enabled": false,
+                "off_time": "00:00",
+                "on_time": "08:00"
+            },
+            "GREEN": {
+                "enabled": false,
+                "off_time": "00:00",
+                "on_time": "08:00"
+            },
+            "RED": {
+                "enabled": false,
+                "off_time": "00:00",
+                "on_time": "08:00"
+            },
+            "UV": {
+                "enabled": false,
+                "off_time": "00:00",
+                "on_time": "08:00"
+            },
+            "WHITE": {
+                "enabled": false,
+                "off_time": "00:00",
+                "on_time": "08:00"
+            }
+        }
+    },
+    "chamber_5": {
+        "fan": {
+            "enabled": false,
+            "speed": 0
+        },
+        "intensity": {
+            "BLUE": 0,
+            "FAR_RED": 0,
+            "GREEN": 0,
+            "RED": 0,
+            "UV": 0,
+            "WHITE": 0
+        },
+        "schedule": {
+            "BLUE": {
+                "enabled": false,
+                "off_time": "00:00",
+                "on_time": "08:00"
+            },
+            "FAR_RED": {
+                "enabled": false,
+                "off_time": "00:00",
+                "on_time": "08:00"
+            },
+            "GREEN": {
+                "enabled": false,
+                "off_time": "00:00",
+                "on_time": "08:00"
+            },
+            "RED": {
+                "enabled": false,
+                "off_time": "00:00",
+                "on_time": "08:00"
+            },
+            "UV": {
+                "enabled": false,
+                "off_time": "00:00",
+                "on_time": "08:00"
+            },
+            "WHITE": {
+                "enabled": false,
+                "off_time": "00:00",
+                "on_time": "08:00"
+            }
+        }
+    },
+    "chamber_6": {
+        "fan": {
+            "enabled": false,
+            "speed": 0
+        },
+        "intensity": {
+            "BLUE": 0,
+            "FAR_RED": 0,
+            "GREEN": 0,
+            "RED": 0,
+            "UV": 0,
+            "WHITE": 0
+        },
+        "schedule": {
+            "BLUE": {
+                "enabled": false,
+                "off_time": "00:00",
+                "on_time": "08:00"
+            },
+            "FAR_RED": {
+                "enabled": false,
+                "off_time": "00:00",
+                "on_time": "08:00"
+            },
+            "GREEN": {
+                "enabled": false,
+                "off_time": "00:00",
+                "on_time": "08:00"
+            },
+            "RED": {
+                "enabled": false,
+                "off_time": "00:00",
+                "on_time": "08:00"
+            },
+            "UV": {
+                "enabled": false,
+                "off_time": "00:00",
+                "on_time": "08:00"
+            },
+            "WHITE": {
+                "enabled": false,
+                "off_time": "00:00",
+                "on_time": "08:00"
+            }
+        }
+    },
+    "chamber_7": {
+        "fan": {
+            "enabled": false,
+            "speed": 0
+        },
+        "intensity": {
+            "BLUE": 0,
+            "FAR_RED": 0,
+            "GREEN": 0,
+            "RED": 0,
+            "UV": 0,
+            "WHITE": 0
+        },
+        "schedule": {
+            "BLUE": {
+                "enabled": false,
+                "off_time": "00:00",
+                "on_time": "08:00"
+            },
+            "FAR_RED": {
+                "enabled": false,
+                "off_time": "00:00",
+                "on_time": "08:00"
+            },
+            "GREEN": {
+                "enabled": false,
+                "off_time": "00:00",
+                "on_time": "08:00"
+            },
+            "RED": {
+                "enabled": false,
+                "off_time": "00:00",
+                "on_time": "08:00"
+            },
+            "UV": {
+                "enabled": false,
+                "off_time": "00:00",
+                "on_time": "08:00"
+            },
+            "WHITE": {
+                "enabled": false,
+                "off_time": "00:00",
+                "on_time": "08:00"
+            }
+        }
+    },
+    "chamber_8": {
+        "fan": {
+            "enabled": false,
+            "speed": 0
+        },
+        "intensity": {
+            "BLUE": 0,
+            "FAR_RED": 0,
+            "GREEN": 0,
+            "RED": 0,
+            "UV": 0,
+            "WHITE": 0
+        },
+        "schedule": {
+            "BLUE": {
+                "enabled": false,
+                "off_time": "00:00",
+                "on_time": "08:00"
+            },
+            "FAR_RED": {
+                "enabled": false,
+                "off_time": "00:00",
+                "on_time": "08:00"
+            },
+            "GREEN": {
+                "enabled": false,
+                "off_time": "00:00",
+                "on_time": "08:00"
+            },
+            "RED": {
+                "enabled": false,
+                "off_time": "00:00",
+                "on_time": "08:00"
+            },
+            "UV": {
+                "enabled": false,
+                "off_time": "00:00",
+                "on_time": "08:00"
+            },
+            "WHITE": {
+                "enabled": false,
+                "off_time": "00:00",
+                "on_time": "08:00"
+            }
+        }
+    },
+    "chamber_9": {
+        "fan": {
+            "enabled": false,
+            "speed": 0
+        },
+        "intensity": {
+            "BLUE": 0,
+            "FAR_RED": 0,
+            "GREEN": 0,
+            "RED": 0,
+            "UV": 0,
+            "WHITE": 0
+        },
+        "schedule": {
+            "BLUE": {
+                "enabled": false,
+                "off_time": "00:00",
+                "on_time": "08:00"
+            },
+            "FAR_RED": {
+                "enabled": false,
+                "off_time": "00:00",
+                "on_time": "08:00"
+            },
+            "GREEN": {
+                "enabled": false,
+                "off_time": "00:00",
+                "on_time": "08:00"
+            },
+            "RED": {
+                "enabled": false,
+                "off_time": "00:00",
+                "on_time": "08:00"
+            },
+            "UV": {
+                "enabled": false,
+                "off_time": "00:00",
+                "on_time": "08:00"
+            },
+            "WHITE": {
+                "enabled": false,
+                "off_time": "00:00",
+                "on_time": "08:00"
+            }
+        }
+    }
+}

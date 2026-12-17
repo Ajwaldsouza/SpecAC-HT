@@ -353,22 +353,60 @@ def parse_settings_document(doc):
     return {"chambers": chambers, "master_on": master_on, "scheduler_running": scheduler_running,
             "fan": fan, "problems": problems}
 
-def _parse_import_legacy(doc, mapped_chambers):
-    """(Replaced in the legacy import step.) Older exports stored a copy of the common
-    fan setting under each chamber."""
-    fan = None
+def parse_legacy_export(doc, mapped_chambers):
+    """An export from the version before saved settings (ea6ef60 and earlier).
+    What it can and cannot tell:
+      - intensities were read from the screen, so they may include values that were
+        never applied, and are all 0 if the old app had been restarted;
+      - schedules are what the old scheduler used;
+      - each chamber's 'fan' is only the last fan command that succeeded in that
+        session ({off, 0} if none was sent), so fan entries are ignored;
+      - All Lights OFF and the scheduler state were not exported.
+    Chamber values are checked as strictly as any import: one malformed chamber
+    refuses the file. Entries whose chamber is unknown (temporary IDs of unmapped
+    boards, numbers not in the mapping, board_N) are skipped and listed.
+    The result is only put on screen for checking; it is never applied by itself."""
+    chambers, skipped, fans = {}, [], []
     for key, cfg in doc.items():
-        number = parse_chamber_key(key)
-        if number is None or number not in mapped_chambers:
-            raise ValueError(f"Unknown or unmapped chamber: {key}")
         if not isinstance(cfg, dict):
             raise ValueError(f"{key} must be a settings object")
-        if "fan" in cfg:
-            local = parse_fan_settings(cfg["fan"])
-            if fan is not None and local != fan:
-                raise ValueError("Conflicting fan settings. The app uses one speed for all fans.")
-            fan = local
-    return fan
+        for group in ("intensity", "schedule"):
+            values = cfg.get(group)
+            if not isinstance(values, dict) or set(values) != set(LED_CHANNEL_NAMES):
+                raise ValueError(f"{key} needs {group} for exactly the six LED channels")
+        try:
+            parsed = parse_chamber_settings(cfg)
+        except ValueError as e:
+            raise ValueError(f"{key}: {e}")
+        for channel, sched in parsed["schedule"].items():
+            for field in ("on_time", "off_time"):
+                if not re.fullmatch(r"[0-9]{2}:[0-9]{2}", sched[field]):
+                    raise ValueError(f"{key} {channel} {field} must be HH:MM")
+        number = parse_chamber_key(key)
+        if number is None:
+            skipped.append(f"{key}: no chamber number"); continue
+        if number >= TEMP_CHAMBER_START:
+            skipped.append(f"{key}: temporary number the old app gave an unmapped board; which board it was is unknown")
+            continue
+        if number not in mapped_chambers:
+            skipped.append(f"{key}: chamber {number} is not in the mapping file"); continue
+        chambers[number] = parsed
+        try: fans.append(parse_fan_settings(cfg["fan"]) if "fan" in cfg else None)
+        except ValueError: fans.append(None)
+    if not chambers:
+        raise ValueError("No chamber in this file matches a mapped chamber" +
+                         (":\n" + "\n".join(skipped) if skipped else ""))
+    speeds = {f["speed"] for f in fans if f and f["enabled"]}
+    if len(speeds) == 1 and all(f and f["enabled"] for f in fans):
+        fan_note = (f"The old export lists every fan at {speeds.pop()}%. Fans are not changed by this; "
+                    "set them with Apply Fans if needed.")
+    else:
+        fan_note = ("Fan entries in old exports only record the last fan command of that session, "
+                    "so they are ignored. Fans are not changed.")
+    unlit = sorted(n for n, cfg in chambers.items()
+                   if not any(cfg["intensity"].values()) and not any(s["enabled"] for s in cfg["schedule"].values()))
+    return {"legacy": True, "chambers": chambers, "skipped": skipped, "fan_note": fan_note,
+            "all_zero": unlit, "master_on": None, "scheduler_running": None, "fan": None}
 
 def parse_import_document(doc, mapped_chambers):
     """Imports are all-or-nothing. Unlike startup, never silently skip a bad chamber."""
@@ -376,10 +414,8 @@ def parse_import_document(doc, mapped_chambers):
     if has_duplicate_keys(doc):
         raise ValueError("The file repeats a key, so which value is meant is unknown")
     if kind == "legacy":
-        fan = _parse_import_legacy(doc, mapped_chambers)
-        doc = dict(doc, format=SETTINGS_FORMAT)
-    else:
-        fan = parse_fan_settings(doc["fan"]) if "fan" in doc else None
+        return parse_legacy_export(doc, mapped_chambers)
+    fan = parse_fan_settings(doc["fan"]) if "fan" in doc else None
     for key, cfg in doc.items():
         if key in SETTINGS_GLOBAL_KEYS:
             continue
@@ -388,7 +424,7 @@ def parse_import_document(doc, mapped_chambers):
             raise ValueError(f"Unknown or unmapped chamber: {key}")
         if not isinstance(cfg, dict):
             raise ValueError(f"{key} must be a settings object")
-        if "fan" in cfg and kind == "current":
+        if "fan" in cfg:
             local = parse_fan_settings(cfg["fan"])
             if fan is not None and local != fan:
                 raise ValueError("Conflicting fan settings. The app uses one speed for all fans.")
@@ -408,6 +444,7 @@ def parse_import_document(doc, mapped_chambers):
     if not parsed["chambers"] and fan is None and not {"master_on", "scheduler_running"}.intersection(doc):
         raise ValueError("No settings found")
     parsed["fan"] = fan
+    parsed["legacy"] = False
     # A file with no global switches must preserve the current ones.
     for key in ("master_on", "scheduler_running"):
         if key not in doc:
@@ -1756,6 +1793,9 @@ class LEDControlGUI:
         except ValueError as e:
             self.gui_queue.put(FileOperationComplete('import', False, str(e)))
             return
+        if settings.get("legacy"):
+            self._load_legacy_export(settings, file_path)
+            return
         chambers = settings["chambers"]
         master = settings["master_on"]
         running = settings["scheduler_running"]
@@ -1780,23 +1820,14 @@ class LEDControlGUI:
             self.set_status("Import cancelled.")
             return
 
+        self.keep_import_copy(file_path)
         self.chamber_settings.update(chambers)
         for number, cfg in chambers.items():
             idx = self.chamber_to_board_idx[number]
+            self.fill_panel(idx, cfg)
             for channel in LED_CHANNEL_NAMES:
-                schedule = cfg["schedule"][channel]
-                entry = self.led_entries[idx, channel]
-                entry.delete(0, tk.END)
-                entry.insert(0, str(cfg["intensity"][channel]))
-                for side in ("on", "off"):
-                    entry = self.channel_time_entries[idx, channel, side]
-                    entry.delete(0, tk.END)
-                    entry.insert(0, schedule[side + "_time"].replace(":", ""))
-                self.channel_schedule_vars[idx, channel].set(schedule["enabled"])
                 self.last_schedule_state.pop((idx, channel), None)
                 self.channel_schedule_frames[idx, channel].config(style="ScheduleBase.TFrame")
-                self.refresh_edit_colours(idx, channel)
-            self.refresh_panel_title(idx)
 
         if master is not None and master != self.master_on:
             self.master_on = master
@@ -1831,6 +1862,61 @@ class LEDControlGUI:
         shown = self.alerts[-3:]
         more = f" (+{len(self.alerts) - 3} earlier, see the log)" if len(self.alerts) > 3 else ""
         self.alert_var.set("ATTENTION: " + "  |  ".join(shown) + more + "   [click to dismiss]")
+
+    def fill_panel(self, idx, cfg):
+        """Put one chamber's values on screen. Changes nothing applied: values that
+        differ from the applied settings show in the pending colour."""
+        for channel in LED_CHANNEL_NAMES:
+            schedule = cfg["schedule"][channel]
+            entry = self.led_entries[idx, channel]
+            entry.delete(0, tk.END)
+            entry.insert(0, str(cfg["intensity"][channel]))
+            for side in ("on", "off"):
+                entry = self.channel_time_entries[idx, channel, side]
+                entry.delete(0, tk.END)
+                entry.insert(0, schedule[side + "_time"].replace(":", ""))
+            self.channel_schedule_vars[idx, channel].set(schedule["enabled"])
+            self.refresh_edit_colours(idx, channel)
+        self.refresh_panel_title(idx)
+
+    def keep_import_copy(self, file_path):
+        """Keep a copy of every accepted import next to the saved settings, for the record."""
+        try:
+            folder = os.path.join(DATA_DIR, "imports")
+            os.makedirs(folder, exist_ok=True)
+            copy = os.path.join(folder, datetime.now().strftime("%Y%m%d-%H%M%S-") + os.path.basename(file_path))
+            shutil.copy2(file_path, copy)
+            log.info(f"Imported {file_path}; copy kept in {copy}")
+        except OSError as e:
+            log.warning(f"Could not keep a copy of the imported file {file_path}: {e}")
+
+    def _load_legacy_export(self, settings, file_path):
+        """An export from the previous version: put its chamber values on screen for
+        checking. Nothing is applied, saved or sent until Apply or Apply All, so the
+        operator can set All Lights OFF and check every chamber first."""
+        name = os.path.basename(file_path)
+        chambers = settings["chambers"]
+        lines = [f"Load {name}? It was exported by the previous version of the app.",
+                 "",
+                 "Fills the panels of chambers " + ", ".join(map(str, sorted(chambers))) +
+                 " for you to check. Nothing is applied or sent until you press Apply or Apply All.",
+                 "Old exports record what was on screen, including values that were never applied.",
+                 "All Lights, the scheduler and the fans are not changed."]
+        if settings["all_zero"]:
+            lines.append("Every intensity is 0 with no schedule in chambers " + ", ".join(map(str, settings["all_zero"])) +
+                         " (the old app showed 0 after a restart). Check them before applying.")
+        if settings["skipped"]:
+            lines.append("Skipped:\n  " + "\n  ".join(settings["skipped"]))
+        lines.append(settings["fan_note"])
+        if not messagebox.askyesno("Load Old Export", "\n".join(lines)):
+            self.set_status("Import cancelled.")
+            return
+        self.keep_import_copy(file_path)
+        for number, cfg in chambers.items():
+            self.fill_panel(self.chamber_to_board_idx[number], cfg)
+        log.info(f"Loaded old export {name} onto the screen for chambers {sorted(chambers)}; nothing applied or sent. "
+                 f"Skipped: {settings['skipped'] or 'none'}")
+        self.set_status(f"Loaded {name} for checking: press Apply or Apply All to send it (nothing sent yet).")
 
     def set_status(self, message, is_error=False):
         """Update status bar using batched updates."""
