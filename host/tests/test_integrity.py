@@ -579,5 +579,96 @@ class ApplyAllIsAllOrNothing(unittest.TestCase):
         self.assertEqual(rig.lines(self.boards[0]), [setall(RED=60)])
 
 
+
+class Preflight(unittest.TestCase):
+    """tools/preflight.py: read-only; says what the app would send at start."""
+    def run_tool(self, data, *extra):
+        import subprocess, sys, tempfile
+        tool = os.path.join(gui.PROJECT_ROOT, "tools", "preflight.py")
+        mapping = os.path.join(self.aux, "map.txt")
+        with open(mapping, "w") as f: f.write("1:SNA\n2:SNB\n3:SNC\n")
+        ports = os.path.join(self.aux, "ports.json")
+        with open(ports, "w") as f: json.dump({"boards": [{"serial": "SNA", "device": "/dev/x1"}]}, f)
+        env = dict(os.environ, SPECAC_SIM_PORTS=ports)
+        done = subprocess.run([sys.executable, "-B", tool, "--data", data, "--mapping", mapping, *extra],
+                              capture_output=True, text=True, env=env)
+        return done.returncode, done.stdout
+
+    def setUp(self):
+        import tempfile, shutil
+        self.data = tempfile.mkdtemp(prefix="specac-preflight-")
+        self.aux = tempfile.mkdtemp(prefix="specac-preflight-aux-")
+        self.addCleanup(shutil.rmtree, self.data, True)
+        self.addCleanup(shutil.rmtree, self.aux, True)
+
+    def listing(self):
+        return sorted(os.listdir(self.data))
+
+    def test_no_settings_file_means_a_first_start_sends_nothing(self):
+        code, out = self.run_tool(self.data)
+        self.assertEqual(code, 0, out)
+        self.assertIn("sends nothing", out)
+
+    def test_leftover_settings_file_is_reported_with_what_it_would_send(self):
+        cfg = chamber({"WHITE": 70, "RED": 40}, {"RED": ("08:00", "20:00", True)})
+        doc = gui.build_settings_document({1: cfg}, True, False, {"enabled": True, "speed": 35})
+        with open(os.path.join(self.data, "settings.json"), "w") as f: json.dump(doc, f)
+        before = self.listing()
+        code, out = self.run_tool(self.data, "--time", "21:00")
+        self.assertEqual(code, 2, out)
+        self.assertIn("chamber  1: " + setall(WHITE=70) + "; FAN_SET 35", out)
+        self.assertIn("chamber  2: FAN_SET 35", out)
+        self.assertIn("mapped but not listed now: chambers [2, 3]", out)
+        code, out = self.run_tool(self.data, "--time", "12:00")
+        self.assertIn("chamber  1: " + setall(WHITE=70, RED=40), out)
+        self.assertEqual(self.listing(), before)  # nothing written
+
+    def test_lights_held_off_darkens_every_mapped_chamber(self):
+        doc = gui.build_settings_document({1: chamber({"RED": 40})}, False, False, None)
+        with open(os.path.join(self.data, "settings.json"), "w") as f: json.dump(doc, f)
+        code, out = self.run_tool(self.data)
+        for n in (1, 2, 3):
+            self.assertIn(f"chamber  {n}: {setall()}", out)
+
+    def test_unloadable_settings_file_is_reported_and_left_alone(self):
+        with open(os.path.join(self.data, "settings.json"), "w") as f:
+            f.write('{"format": 1, "master_on ": false, "scheduler_running": false}')
+        before = self.listing()
+        code, out = self.run_tool(self.data)
+        self.assertEqual(code, 2, out)
+        self.assertIn("would NOT load it", out)
+        self.assertEqual(self.listing(), before)
+
+
+class ReleasingAllLightsOff(unittest.TestCase):
+    """All Lights ON after OFF: chambers that have no values stay dark. Ask first."""
+    def setUp(self):
+        self.rig = Rig(self)
+        self.b1, self.b2 = self.rig.board(1), self.rig.board(2)
+        self.app = self.rig.app([self.b1, self.b2], {1: chamber({"RED": 40})})
+        self.app.master_on = False
+
+    def test_no_keeps_the_lights_off(self):
+        self.rig.answers = [False]
+        self.app.toggle_all_lights(); self.rig.pump(self.app)
+        self.assertFalse(self.app.master_on)
+        self.assertEqual(self.rig.lines(), [])
+        kind, title, text = self.rig.dialogs[-1]
+        self.assertEqual(kind, "askyesno"); self.assertIn("2", text); self.assertIn("dark", text)
+
+    def test_yes_releases_and_sends_only_to_chambers_with_values(self):
+        self.rig.answers = [True]
+        self.app.toggle_all_lights(); self.rig.pump(self.app)
+        self.assertTrue(self.app.master_on)
+        self.assertEqual(self.rig.lines(self.b1), [setall(RED=40)])
+        self.assertEqual(self.rig.lines(self.b2), [])
+
+    def test_no_question_when_every_chamber_has_values(self):
+        app = self.rig.app([self.b1], {1: chamber({"RED": 40})}); app.master_on = False
+        app.toggle_all_lights(); self.rig.pump(app)
+        self.assertEqual([d for d in self.rig.dialogs if d[0] == "askyesno"], [])
+        self.assertTrue(app.master_on)
+
+
 if __name__ == "__main__":
     unittest.main()

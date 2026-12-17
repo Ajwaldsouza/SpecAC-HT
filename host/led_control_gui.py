@@ -1579,6 +1579,15 @@ class LEDControlGUI:
         """Toggle all lights on or off on all boards using master control."""
         if not self.boards: messagebox.showwarning("No Boards", "No boards available."); return
         target_state_on = not self.master_on
+        if target_state_on:
+            unset = [str(b.chamber_number or i + 1) for i, b in enumerate(self.boards)
+                     if b.chamber_number not in self.chamber_settings]
+            if unset and not messagebox.askyesno(
+                    "Release All Lights OFF?",
+                    f"Chambers {', '.join(unset)} have no values in this app. All Lights OFF made them dark, "
+                    "and they will stay dark until you apply values to them.\n\nRelease All Lights OFF now?"):
+                self.set_status("All Lights OFF kept.")
+                return
         self.master_on = target_state_on
         self.master_button_var.set("All Lights OFF" if self.master_on else "All Lights ON")
         status_msg = self.cmd_messages['lights_on'] if self.master_on else self.cmd_messages['lights_off']
