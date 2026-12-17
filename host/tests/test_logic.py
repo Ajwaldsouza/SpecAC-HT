@@ -233,7 +233,7 @@ class HealthCheck(unittest.TestCase):
     def test_new_port_means_replugged_and_resends(self):
         self.inventory(device="/dev/ttyACM9")
         self.assertTrue(self.board._reopen)
-        self.assertEqual(self.board.sent, ["SETALL 5 5 5 5 5 5", "FAN_SET 50"])
+        self.assertEqual(self.board.sent, ["SETALL 5 5 5 5 5 5", "FAN_SET 50", "FAN_STATUS"])  # then the health check
 
     def test_superseded_inventory_changes_nothing(self):
         old_boards = list(self.app.boards)
@@ -473,13 +473,13 @@ class DesiredState(unittest.TestCase):
         self.assertEqual(self.board.sent, [])
         app._reconcile_inventory(app.boards, {"SERIAL1": "/dev/test"})
         self.board.drain()
-        self.assertEqual(self.board.sent, ["SETALL 8 8 8 8 8 8", "FAN_SET 60"])
+        self.assertEqual(self.board.sent, ["SETALL 8 8 8 8 8 8", "FAN_SET 60", "FAN_STATUS"])  # then the health check
         app._reconcile_inventory(app.boards, {})
         self.board.drain()
         self.assertFalse(self.board.present)
         app._reconcile_inventory(app.boards, {"SERIAL1": "/dev/test"})
         self.board.drain()
-        self.assertEqual(self.board.sent, ["SETALL 8 8 8 8 8 8", "FAN_SET 60"] * 2)
+        self.assertEqual(self.board.sent, ["SETALL 8 8 8 8 8 8", "FAN_SET 60", "FAN_STATUS"] * 2)
 
     def test_off_released_before_first_connection_leaves_unconfigured_board_alone(self):
         app = gui.LEDControlGUI.__new__(gui.LEDControlGUI)
@@ -532,7 +532,9 @@ class DesiredState(unittest.TestCase):
         self.assertEqual(self.board.sent, ["SETALL 1 1 1 1 1 1", "SETALL 9 9 9 9 9 9"])
         self.assertEqual(self.board.confirmed_leds, (9,) * 6)
 
-    def test_led_failure_leaves_fan_pending_for_the_retry(self):
+    def test_no_answer_to_the_leds_leaves_the_fan_for_the_next_pass(self):
+        # "Max retries exceeded": the board did not answer at all, so the fan is not tried
+        # against it in the same pass. An ERR reply is different: see test_integrity.
         self.board.send_led_command([5] * 6, 0)
         self.board.set_fan_speed_command(40, 0)
         self.board.replies = [False]

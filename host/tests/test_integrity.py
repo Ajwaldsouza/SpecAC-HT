@@ -213,5 +213,52 @@ class NoStaleRetransmission(unittest.TestCase):
         self.assertNotIn("result=FAILED", log)
 
 
+
+class LedAndFanAreIndependent(unittest.TestCase):
+    """A board that answers keeps both outputs and its health check, even if one output
+    fails (ERR reply, e.g. its LED driver's I2C). A board that does not answer is not
+    tried again for the other output in the same pass: that only costs time."""
+    def setUp(self):
+        self.rig = Rig(self)
+        self.board = self.rig.board(1)
+        self.app = self.rig.app([self.board], {1: chamber({"RED": 40})})
+
+    def test_led_driver_error_still_sets_the_fan_and_keeps_checking_it(self):
+        rig, board = self.rig, self.board
+        rig.fw(board).i2c_ok = False
+        board.send_led_command([300] * 6, 0); board.set_fan_speed_command(60, 0)
+        rig.pump(self.app)
+        self.assertEqual(rig.lines(), ["SETALL 300 300 300 300 300 300", "FAN_SET 60"])
+        self.assertEqual(rig.fw(board).fan, 60)
+        self.assertEqual((board.confirmed_leds, board.confirmed_fan), (None, 60))
+        rig.wire.clear()
+        rig.inventory(self.app)
+        self.assertEqual(rig.lines(), ["SETALL 300 300 300 300 300 300", "FAN_STATUS"])
+        self.assertEqual(board.observed_fan, 60)
+
+    def test_board_that_does_not_answer_is_not_tried_again_in_the_same_pass(self):
+        rig, board = self.rig, self.board
+        rig.faults[board.port] = ["drop"] * 3
+        board.send_led_command([300] * 6, 0); board.set_fan_speed_command(60, 0)
+        rig.pump(self.app)
+        self.assertEqual(rig.lines(), ["SETALL 300 300 300 300 300 300"] * 3)
+        rig.wire.clear(); rig.faults[board.port] = ["drop"] * 3
+        rig.inventory(self.app)
+        self.assertEqual(rig.lines(), ["SETALL 300 300 300 300 300 300"] * 3)  # no fan, no health check
+        rig.wire.clear()
+        rig.inventory(self.app)  # it answers again
+        self.assertEqual(rig.lines(), ["SETALL 300 300 300 300 300 300", "FAN_SET 60", "FAN_STATUS"])
+
+    def test_fan_error_does_not_hold_up_a_schedule_change_or_the_health_check(self):
+        rig, board = self.rig, self.board
+        rig.fw(board).fan_ok = False
+        board.set_fan_speed_command(60, 0); rig.pump(self.app)
+        rig.wire.clear()
+        board.send_led_command([0] * 6, 0); rig.pump(self.app)       # a scheduled OFF
+        rig.inventory(self.app)
+        self.assertEqual(rig.lines(), ["SETALL 0 0 0 0 0 0", "FAN_SET 60", "FAN_SET 60", "FAN_STATUS"])
+        self.assertEqual(rig.fw(board).duties, [0] * 6)
+
+
 if __name__ == "__main__":
     unittest.main()

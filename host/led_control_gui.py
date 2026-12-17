@@ -594,6 +594,7 @@ class BoardConnection:
         self._sync_queued = False   # a SYNC item is waiting in the queue
         self._sync_running = False  # a SYNC is being sent now
         self._reopen = False        # the inventory saw the board on a new port: reopen before the next command
+        self._unreachable = False   # the last command got no answer at all: skip this pass's health check
         # Health check (FAN_STATUS, read-only, nothing written to flash):
         self._probe_queued = False
         self.observed_fan = None; self.observed_rpm = None; self.observed_at = None
@@ -779,6 +780,7 @@ class BoardConnection:
         # Audit trail: one line per command with its outcome
         elapsed = time.monotonic() - started
         if success is None:
+            self._unreachable = False
             log.info(f"CMD chamber={self.chamber_number} serial={self.serial_number} port={self.port} "
                      f"command='{command_str}' result=SUPERSEDED ({message}) time={elapsed:.2f}s")
             return None
@@ -789,6 +791,9 @@ class BoardConnection:
             log.error(f"CMD chamber={self.chamber_number} serial={self.serial_number} port={self.port} "
                       f"sent='{command_str}' result=FAILED ({message}) time={elapsed:.2f}s")
 
+        # The board answered with an error (e.g. ERR:[Errno 5] EIO from its LED driver's I2C):
+        # it is reachable, so its other output is still sent. Any other failure means no answer.
+        self._unreachable = not success and not message.startswith("Board Error")
         # Report result via GUI Queue
         self.gui_queue.put(CommandComplete(self, command_type, success, message))
         return success
@@ -817,9 +822,11 @@ class BoardConnection:
             # Pass again while something is pending: a reconnect while sending one value
             # clears the confirmation of the value sent before it, and a newer request may
             # have replaced a value during its retries. The inventory picks up any rest.
+            failed = set()  # outputs the board refused in this sync: retried by the next inventory pass
             for _ in range(5):
                 sent = False
                 for kind, command in (("leds", self.CMD_SETALL), ("fan", self.CMD_FAN_SET)):
+                    if kind in failed: continue
                     with self.state_lock:
                         taken = self._take_pending(kind)
                     if taken is None: continue
@@ -830,7 +837,10 @@ class BoardConnection:
                     with self.state_lock:
                         # superseded (None): an earlier attempt may or may not have arrived
                         setattr(self, f"confirmed_{kind}", value if ok else None)
-                    if ok is False: return  # board not answering; the rest waits for the retry
+                    if ok is False:
+                        if self._unreachable:
+                            return  # no answer: the other output waits for the next pass
+                        failed.add(kind)
                 if not sent: return
         finally:
             with self.state_lock: self._sync_running = False
@@ -844,7 +854,10 @@ class BoardConnection:
         so a board whose readback is simply off cannot wear out its flash."""
         with self.state_lock:
             self._probe_queued = False
-            if self._sync_queued or self._sync_running: return
+        if self._unreachable:
+            self._unreachable = False
+            return  # the command just before got no answer; the next inventory pass tries again
+        pending_before = self.needs_sync()  # e.g. an output the board refused: retried next pass, not now
         ok, reply = self._send_receive_command("FAN_STATUS", self._parse_fan_status)
         if not ok:
             self.gui_queue.put(ProbeResult(self, False, reply))
@@ -871,14 +884,15 @@ class BoardConnection:
                         "the board reset or was changed; sending its values again")
         elif self.readback_suspect and first_report:
             log.error(f"[{self.label}] fan still reads {percent}% after resending {expected}%: not resent again")
-        if self.needs_sync():  # also after a reconnect made by this check
+        if not pending_before and self.needs_sync():  # this check found a reset, or reconnected
             self.request_sync(board_idx)
         self.gui_queue.put(ProbeResult(self, True))
 
     def request_probe(self, board_idx=None):
-        """Queue one health check, unless one is waiting or values are being sent."""
+        """Queue one health check, unless one is waiting. It runs after any values being
+        sent, so a board with one output in error is still checked."""
         with self.state_lock:
-            if not self.present or self._probe_queued or self._sync_queued or self._sync_running: return
+            if not self.present or self._probe_queued: return
             self._probe_queued = True
         self.queue_command(self.CMD_PROBE, None, board_idx)
 
@@ -2204,8 +2218,8 @@ class LEDControlGUI:
             if board.present and board.needs_sync():
                 log.info(f"[{board.label}] has not confirmed its settings; resending")
                 board.request_sync(idx)
-            elif board.present:
-                board.request_probe(idx)
+            if board.present:
+                board.request_probe(idx)  # after the resend, on the same queue
             self.refresh_panel_status(idx)
 
     def panel_status(self, board):

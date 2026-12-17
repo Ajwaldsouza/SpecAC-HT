@@ -52,6 +52,7 @@ class Firmware:
         self.duties = [0] * 6
         self.fan = 0
         self.i2c_ok = True
+        self.fan_ok = True        # False: FAN_SET answers ERR (not possible with main.py today; kept for the inverse case)
         self.tach_ok = True
         self.status_reply = None  # bytes to answer FAN_STATUS with instead of the real reading
 
@@ -65,6 +66,8 @@ class Firmware:
                     self.duties[i] = value
                 return b"OK"
             if parts and parts[0] == "FAN_SET" and len(parts) == 2:
+                if not self.fan_ok:
+                    raise ValueError("fan fault")
                 self.fan = max(0, min(100, int(parts[1])))
                 return b"OK"
             if parts and parts[0] == "FAN_STATUS":
