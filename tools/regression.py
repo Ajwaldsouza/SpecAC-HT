@@ -230,6 +230,16 @@ root = tk.Tk()
 root.withdraw()
 RECONCILE_SECONDS = 5  # the app retries every 30 s; shortened here so the checks run quickly
 appmod.TIMINGS['reconcile'] = RECONCILE_SECONDS * 1000
+# Exercise the production startup path with an isolated clock source.
+# These substitutions live only in this process. No runtime bypass flag.
+verified = threading.Event()
+appmod.needs_clock_check = lambda: True
+appmod.clock_synchronised = verified.is_set
+timed = appmod.default_chamber_settings()
+timed["intensity"]["RED"] = 40
+timed["schedule"]["RED"] = {"on_time":"08:00", "off_time":"20:00", "enabled":True}
+appmod.save_settings_file(appmod.SETTINGS_FILE,
+                          appmod.build_settings_document({1:timed}, True, False, None))
 app = appmod.LEDControlGUI(root)
 
 
@@ -241,6 +251,18 @@ def scenario():
           ok and found[:-1] == MAPPED and found[-1] >= 1000, f"found {found}")
     check("1a missing chamber 16 has its own disconnected panel",
           not app.boards[index_of(16)].present and panel_text(16).startswith("Disconnected"))
+    yield pause(0.5)
+    check("16a unverified clock withholds the saved scheduled chamber and shows its number",
+          not app.clock_ready and not writes(sim_board(1))
+          and "chambers 1" in app.alert_var.get() and "Waiting for clock" in panel_text(1)
+          and bool(app.clock_button.winfo_manager()), app.alert_var.get())
+    verified.set()
+    ok = yield wait(lambda: app.clock_ready and boards_idle() and writes(sim_board(1)), 20)
+    yield pause(1.0)
+    check("16b clock approval restores once and clears the warning",
+          ok and [cmd for _, cmd, _ in writes(sim_board(1))] == ["SETALL 0 0 1638 0 0 0"]
+          and "Clock unverified" not in app.alert_var.get() and not app.clock_button.winfo_manager(),
+          str(writes(sim_board(1))))
     app.toggle_all_lights()
     sim.replug(16)
     ok = yield wait(lambda: sim.board(16).duties == [0] * 6 and panel_text(16).startswith("OK"), 15)
@@ -250,6 +272,7 @@ def scenario():
     yield wait(boards_idle, 15)
     before_2 = len(writes(sim_board(2)))
 
+    app.channel_schedule_vars[index_of(1), "RED"].set(False)
     # 2. Apply one chamber
     levels_1 = [10, 20, 30, 40, 50, 60]
     set_levels(1, levels_1)
@@ -268,7 +291,7 @@ def scenario():
               and sim_board(1).duties == duties(levels_1), 10)
     check("3a Apply All sends every chamber its values", ok, sim.status())
     app.toggle_all_lights()
-    ok = yield wait(lambda: all(b.duties == [0] * 6 for b in sim.boards), 10)
+    ok = yield wait(lambda: all(sim_board(c).duties == [0] * 6 for c in MAPPED), 10)
     check("3b All Lights OFF sets every channel to 0", ok, sim.status())
     app.toggle_all_lights()
     ok = yield wait(lambda: sim_board(1).duties == duties(levels_1) and sim_board(2).duties == duties(levels_2), 10)
@@ -448,7 +471,7 @@ def scenario():
         app.apply_board_settings(index_of(chamber))
     yield wait(lambda: [sim_board(c).duties for c in (1, 2, 3)] == [duties(levels_1), duties(levels_2), duties(levels_3)], 15)
     app.toggle_all_lights()  # off, so every chamber gets a command
-    ok = yield wait(lambda: all(b.duties == [0] * 6 for b in sim.boards), 15)
+    ok = yield wait(lambda: all(sim_board(c).duties == [0] * 6 for c in MAPPED), 15)
     ok = ok and (yield wait(lambda: all(panel_text(c).startswith("OK") for c in (1, 2, 3)), 5))
     check("10a every chamber panel shows OK after a successful command", ok,
           str({c: panel_text(c) for c in (1, 2, 3)}))
@@ -663,11 +686,11 @@ def scenario():
     app.chamber_settings.pop(unmapped.chamber_number, None)  # as if never applied
     sim.board(UNMAPPED).duties = [5] * 6  # running its own saved values
     app.toggle_all_lights(); yield wait(boards_idle, 15)  # OFF
-    off_ok = sim.board(UNMAPPED).duties == [0] * 6
+    off_ok = sim.board(UNMAPPED).duties == [5] * 6 and not writes(sim.board(UNMAPPED))
     sim.board(UNMAPPED).duties = [5] * 6
     sent_unmapped = len(writes(sim.board(UNMAPPED)))
     app.toggle_all_lights(); yield wait(boards_idle, 15)  # ON
-    check("14h All Lights OFF darkens a chamber with no settings; ON does not send it zeros",
+    check("14h unmapped board stays read-only including during master OFF and ON",
           off_ok and sim.board(UNMAPPED).duties == [5] * 6 and len(writes(sim.board(UNMAPPED))) == sent_unmapped,
           f"off ok {off_ok}; unmapped board now {sim.board(UNMAPPED).duties}")
     saved = read_saved()
@@ -792,8 +815,13 @@ def long_phase():
             cfg["intensity"]["RED"] = c
             cfg["intensity"]["BLUE"] = 100 - c
             doc[f"chamber_{c}"] = cfg
+        # This pass checks exact wire history. A real-time schedule boundary
+        # must not create an extra legitimate write partway through the pass.
+        for row in doc[f"chamber_{c}"]["schedule"].values():
+            row["enabled"] = False
     appmod.save_settings_file(appmod.SETTINGS_FILE, doc)
     expected = expected_outputs(None)
+    before_writes = {c: len(writes(sim_board(c))) for c in MAPPED}
     for c in MAPPED:
         sim.unplug(c)
         sim_board(c).saved_duties, sim_board(c).saved_fan = [7] * 6, 99  # what they come back with
@@ -814,9 +842,14 @@ def long_phase():
               started and len(expected) == len(MAPPED) and ok and took <= 35 and total_commands() > sent_while_absent,
               f"started {started}; took {took:.1f} s; wrong: "
               f"{[(c, sim_board(c).duties, sim_board(c).fan) for c in expected if [sim_board(c).duties, sim_board(c).fan] != list(expected[c])]}")
-        check("15b [long] the unmapped board got no command", len(writes(sim.board(UNMAPPED))) == unmapped_before,
+        check("15b [long] the unmapped board got no output-changing command", len(writes(sim.board(UNMAPPED))) == unmapped_before,
               str(writes(sim.board(UNMAPPED))[unmapped_before:]))
         time.sleep(5)
+        actual = {c: [cmd for _, cmd, _ in writes(sim_board(c))[before_writes[c]:]] for c in MAPPED}
+        wanted = {c: ["SETALL " + " ".join(map(str, levels)), f"FAN_SET {fan}"]
+                  for c, (levels, fan) in expected.items()}
+        check("15d [long] every board got exactly one correct LED and fan command in order",
+              actual == wanted, f"wanted {wanted}, got {actual}")
         b = sim_board(2)
         b.saved_duties, b.saved_fan = [7] * 6, 99
         sim.reboot(2)

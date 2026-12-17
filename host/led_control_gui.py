@@ -11,7 +11,9 @@ import re
 import logging
 import logging.handlers
 import shutil
-from collections import namedtuple
+import subprocess
+import sys
+from collections import Counter, namedtuple
 from serial.tools import list_ports # type: ignore
 from datetime import datetime # No need for timedelta here
 # Removed ThreadPoolExecutor from BoardConnection, using direct threads for simplicity now
@@ -97,6 +99,20 @@ SERIAL_MAPPING_FILE = os.path.join(PROJECT_ROOT, "microcontroller", "microcontro
 DEFAULT_DOCUMENTS_PATH = os.path.join(os.path.expanduser("~"), "Documents")
 SIM_PORTS_ENV = "SPECAC_SIM_PORTS"
 
+def needs_clock_check():
+    return sys.platform.startswith("linux") and not os.environ.get(SIM_PORTS_ENV)
+
+
+def clock_synchronised():
+    """Require verified time on the live Linux host. Never block the Tk thread."""
+    try:
+        result = subprocess.run(["timedatectl", "show", "-p", "NTPSynchronized", "--value"],
+                                capture_output=True, text=True, timeout=3)
+        return result.returncode == 0 and result.stdout.strip() == "yes"
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
 def data_directory():
     """Keep simulator autosaves and logs separate, even with an inherited production path."""
     production = os.path.join(DEFAULT_DOCUMENTS_PATH, "SpecAC-HT")
@@ -169,8 +185,56 @@ ZERO_DUTY_CYCLES = tuple([0] * NUM_LED_CHANNELS) # Use tuple for immutable zero 
 XIAO_VID = 0x2E8A  # MicroPython on RP2040
 XIAO_PID = 0x0005
 
+def read_mapping(path, *, complete=True):
+    """Read one unambiguous chamber -> USB serial mapping, or reject the file."""
+    mapping = {}
+    with open(path, encoding="utf-8") as f:
+        for line_no, raw in enumerate(f, 1):
+            line = raw.strip()
+            if not line or line.startswith("#"):
+                continue
+            match = re.fullmatch(r"([1-9][0-9]*):\s*([^\s:]+)", line)
+            if not match:
+                raise ValueError(f"Invalid mapping line {line_no} in {path}")
+            chamber, serial_number = int(match[1]), match[2]
+            if chamber > MAX_BOARDS or chamber in mapping:
+                raise ValueError(f"Invalid or repeated chamber {chamber} on line {line_no}")
+            if serial_number in mapping.values():
+                raise ValueError(f"Repeated serial {serial_number} on line {line_no}")
+            mapping[chamber] = serial_number
+    missing = sorted(set(range(1, MAX_BOARDS + 1)) - mapping.keys())
+    if complete and missing:
+        raise ValueError(f"Missing chamber numbers in {path}: {missing}")
+    return mapping
+
+
+def partition_ports(ports):
+    """Quarantine every participant in a collision, including the first one."""
+    serials = Counter(sn for device, sn in ports)
+    devices = Counter(device for device, sn in ports)
+    safe, problems = [], []
+    for device, sn in ports:
+        if not isinstance(sn, str) or not sn.strip() or sn != sn.strip():
+            problems.append(f"Missing or invalid USB serial on {device}")
+        elif not device:
+            problems.append(f"Missing device path for {sn}")
+        elif serials[sn] > 1 or devices[device] > 1:
+            problems.append(f"Duplicate USB identity or port: {sn} on {device}")
+        else:
+            safe.append((device, sn))
+    return safe, problems
+
+
+def unique_ports(ports):
+    """Preflight requires a completely unambiguous inventory."""
+    safe, problems = partition_ports(ports)
+    if problems:
+        raise ValueError("; ".join(problems))
+    return safe
+
+
 def list_board_ports():
-    """Return (device, serial_number) for every connected chamber board.
+    """Return raw (device, serial_number) pairs, including missing and duplicate IDs.
 
     Normally this lists USB serial ports with the XIAO RP2040 VID/PID. If the
     SPECAC_SIM_PORTS environment variable names a simulator ports file, the
@@ -180,10 +244,9 @@ def list_board_ports():
     if sim_file:
         with open(sim_file, 'r') as f:
             data = json.load(f)
-        return [(b["device"], b["serial"]) for b in data.get("boards", [])
-                if b.get("device") and b.get("serial")]
+        return [(b["device"], b.get("serial")) for b in data.get("boards", []) if b.get("device")]
     return [(p.device, p.serial_number) for p in list_ports.comports()
-            if p.vid == XIAO_VID and p.pid == XIAO_PID and p.serial_number]
+            if p.vid == XIAO_VID and p.pid == XIAO_PID]
 # --- End Board Discovery ---
 
 
@@ -191,7 +254,7 @@ def list_board_ports():
 # What each chamber should be running, keyed by chamber number:
 #   {"intensity": {channel: percent 0-100},
 #    "schedule":  {channel: {"on_time": "HH:MM", "off_time": "HH:MM", "enabled": bool}}}
-# The screen is only an editor for it: Apply (or ticking En) copies the screen into it,
+# The screen is only an editor for it: Apply or Apply All copies the screen into it,
 # and everything sent to the boards, plus Export, is computed from it.
 DEFAULT_ON_TIME = "08:00"
 DEFAULT_OFF_TIME = "00:00"
@@ -499,10 +562,20 @@ def build_settings_document(chamber_settings, master_on, scheduler_running, fan)
         doc[f"chamber_{number}"] = entry
     return doc
 
+def sync_directory(folder):
+    """On POSIX an atomic rename alone does not guarantee power-loss durability."""
+    if os.name == "posix":
+        fd = os.open(folder, os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+
 def save_settings_file(path, doc):
     """Write doc to path so that a crash or power cut leaves either the old file or
     the new one, never a half-written one: write a temporary file, flush it to
-    disk, then rename it over the old one."""
+    disk, then rename it over the old one. False means replaced but directory sync failed."""
     folder = os.path.dirname(path) or "."
     os.makedirs(folder, exist_ok=True)
     tmp = path + ".tmp"
@@ -510,27 +583,65 @@ def save_settings_file(path, doc):
         json.dump(doc, f, indent=2, sort_keys=True)
         f.flush(); os.fsync(f.fileno())
     os.replace(tmp, path)
-    try:  # make the rename itself durable (POSIX; not possible on Windows)
-        fd = os.open(folder, os.O_RDONLY)
-        try: os.fsync(fd)
-        finally: os.close(fd)
-    except OSError: pass
+    try:
+        sync_directory(folder)
+    except OSError as error:
+        # The visible file is already committed. Reverting the GUI now would
+        # cause a different treatment to take effect on a subsequent restart.
+        log.error(f"Settings replaced. Directory sync failed: {error}")
+        return False
+    return True
+
+
+def off_marker(path):
+    return path + ".lights-off"
+
+
+def record_dark_hold(path):
+    """A zero-byte latch can survive a failed settings rewrite (e.g. no space for JSON)."""
+    folder = os.path.dirname(path) or "."
+    os.makedirs(folder, exist_ok=True)
+    with open(off_marker(path), "ab") as marker:
+        os.fsync(marker.fileno())
+    sync_directory(folder)
+
 
 BAD_COPIES_KEPT = 20
 
 def keep_bad_copy(path):
-    """Copy a settings file the app will not use as it is to <path>.bad-YYYYmmdd-HHMMSS
+    """Copy a settings file the app will not use as it is to <path>.bad-YYYYmmdd-HHMMSS-seqN
     (never over an earlier copy), keeping the newest BAD_COPIES_KEPT. Returns the copy's
     path; raises OSError if no copy could be made."""
-    base = f"{path}.bad-{datetime.now().strftime('%Y%m%d-%H%M%S')}"
-    target, n = base, 1
-    while os.path.exists(target):
-        target, n = f"{base}-{n}", n + 1
-    shutil.copy2(path, target)
     folder, name = os.path.split(path)
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    # Older releases had only wall time and an optional same-second suffix.
+    # New copies carry a sequence across timestamps, including backward clock steps.
+    pattern = re.compile(re.escape(name) + r"\.bad-(\d{8}-\d{6})(?:-(seq)?(\d+))?")
+    copies = []
+    sequence = 0
+    for filename in os.listdir(folder or "."):
+        match = pattern.fullmatch(filename)
+        if match:
+            stamp_old, version, suffix = match.groups()
+            serial = int(suffix or 0)
+            if version:
+                sequence = max(sequence, serial)
+            copies.append((serial if version else 0, stamp_old, serial, filename))
+    target = f"{path}.bad-{stamp}-seq{sequence + 1}"
+    with open(path, "rb") as src, open(target, "xb") as dst:
+        try:
+            shutil.copyfileobj(src, dst)
+            dst.flush()
+            os.fsync(dst.fileno())
+        except OSError:
+            try:
+                os.remove(target)
+            except OSError:
+                log.exception("Could not remove incomplete backup")
+            raise
+    sync_directory(folder or ".")
     try:
-        copies = sorted(f for f in os.listdir(folder or ".") if f.startswith(name + ".bad-"))
-        for old in copies[:-BAD_COPIES_KEPT]:
+        for *_, old in sorted(copies)[:max(0, len(copies) + 1 - BAD_COPIES_KEPT)]:
             os.remove(os.path.join(folder, old))
     except OSError as e:
         log.warning(f"Could not remove old copies of bad settings: {e}")
@@ -593,11 +704,6 @@ class CommandComplete(GUIAction):
         self.success = success
         self.message = message
         self.extra_info = extra_info
-class SchedulerUpdate(GUIAction):
-    def __init__(self, board_idx, channel_name, active):
-        self.board_idx = board_idx
-        self.channel_name = channel_name
-        self.active = active
 class FileOperationComplete(GUIAction):
     def __init__(self, operation_type, success, message, data=None):
         self.operation_type = operation_type
@@ -659,6 +765,7 @@ class BoardConnection:
         # while its generation is still the newest, so a retry never resends a value that
         # a newer request (e.g. All Lights OFF) has replaced.
         self._gen_leds = 0; self._gen_fan = 0
+        self._ack_led_gen = None
         self._sync_queued = False   # a SYNC item is waiting in the queue
         self._sync_running = False  # a SYNC is being sent now
         self._reopen = False        # the inventory saw the board on a new port: reopen before the next command
@@ -693,7 +800,7 @@ class BoardConnection:
         Returns None if the board is not connected at all."""
         self._port_problem = None
         try:
-            ports = list_board_ports()
+            ports, _ = partition_ports(list_board_ports())
         except Exception as e:
             # Not the last known port: after a replug the OS may have given that name to
             # another chamber's board, and the protocol cannot tell boards apart.
@@ -734,6 +841,7 @@ class BoardConnection:
             with self.state_lock:
                 had = self.confirmed_leds is not None or self.confirmed_fan is not None
                 self.confirmed_leds = None; self.confirmed_fan = None
+                self.stall_count = 0
                 self.conn_id += 1  # readings and confirmations from before are no longer valid
                 self._reset_readback_watch_locked()
             if had:
@@ -801,17 +909,21 @@ class BoardConnection:
             command_bytes = (command_str + '\n').encode('utf-8')
             retries = 0
             while retries <= self.MAX_RETRIES:
+                if retries and still_wanted is not None and not still_wanted():
+                    return None, "superseded before reconnect"
                 if not self.is_connected: # Check connection at start of each retry loop
                     if not self._connect():
                          return False, f"Reconnect failed: {self.last_error}"
-                if still_wanted is not None and not still_wanted():
-                    return None, "superseded by a newer request before it was sent" + (" again" if retries else "")
-
                 try:
                     # Clear input buffer before sending
                     if self.serial_conn.in_waiting > 0:
                         self.serial_conn.reset_input_buffer()
 
+                    # Check after serial buffer operations, immediately before dispatch.
+                    if not self.present or self._reopen:
+                        return False, "USB identity changed before dispatch"
+                    if still_wanted is not None and not still_wanted():
+                        return None, "superseded before dispatch" + (" on retry" if retries else "")
                     self.serial_conn.write(command_bytes)
                     self.serial_conn.flush()
                     response_bytes = self.serial_conn.readline()
@@ -830,6 +942,8 @@ class BoardConnection:
                     self._disconnect() # Disconnect on any communication error
                     if retries > self.MAX_RETRIES:
                         return False, f"Max retries exceeded: {self.last_error}"
+                    if still_wanted is not None and not still_wanted():
+                        return None, "superseded before retry delay"
                     time.sleep(self.RETRY_DELAY * retries)
 
                 except Exception as e: # Catch unexpected errors
@@ -841,7 +955,7 @@ class BoardConnection:
             return False, f"Send/Receive failed after {self.MAX_RETRIES} retries"
 
 
-    def _execute_command(self, command_type, args, board_idx, still_wanted=None):
+    def _execute_command(self, command_type, args, board_idx, still_wanted=None, generation=None):
         """Send one command. Returns True (OK), False (failed) or None (a newer request
         replaced it before it was written, or before a retry: not sent again)."""
         success = False
@@ -865,6 +979,18 @@ class BoardConnection:
 
         # Audit trail: one line per command with its outcome
         elapsed = time.monotonic() - started
+        # Publish confirmation before notifying Tk, so OFF counts cannot lag a reply.
+        if generation is not None:
+            with self.state_lock:
+                if command_type == self.CMD_SETALL:
+                    self.confirmed_leds = args if success else None
+                    if success:
+                        self.leds_acked_at = time.time()
+                        self._ack_led_gen = generation
+                else:
+                    self.confirmed_fan = args if success else None
+                    if success:
+                        self._fan_ack_seq += 1
         if success is None:
             self._unreachable = False
             log.info(f"CMD chamber={self.chamber_number} serial={self.serial_number} port={self.port} "
@@ -898,6 +1024,12 @@ class BoardConnection:
         with self.state_lock:
             return getattr(self, f"_gen_{kind}") == generation
 
+    def _may_continue(self, kind="probe", generation=None):
+        with self.state_lock:
+            if kind != "leds" and self._force_leds and self.desired_leds == ZERO_DUTY_CYCLES:
+                return False
+            return generation is None or getattr(self, f"_gen_{kind}") == generation
+
     def _run_sync(self, board_idx):
         """Send the latest desired LED and fan values that are not confirmed. Requests
         made while this one waited in the queue collapse into it, so only the newest
@@ -919,12 +1051,12 @@ class BoardConnection:
                     value, generation = taken
                     sent = True
                     ok = self._execute_command(command, value, board_idx,
-                                               lambda k=kind, g=generation: self._is_newest(k, g))
-                    with self.state_lock:
-                        # superseded (None): an earlier attempt may or may not have arrived
-                        setattr(self, f"confirmed_{kind}", value if ok else None)
-                        if ok and kind == "fan": self._fan_ack_seq += 1
-                        if ok and kind == "leds": self.leds_acked_at = time.time()
+                                               lambda k=kind, g=generation: self._may_continue(k, g),
+                                               generation)
+                    # A replacement lighting command, especially OFF, takes priority
+                    # over fan restoration after a lost acknowledgement.
+                    if kind == "leds" and not self._is_newest(kind, generation):
+                        break
                     if ok is False:
                         if self._unreachable:
                             return  # no answer: the other output waits for the next pass
@@ -947,7 +1079,9 @@ class BoardConnection:
             self._unreachable = False
             return  # the command just before got no answer; the next inventory pass tries again
         pending_before = self.needs_sync()  # e.g. an output the board refused: retried next pass, not now
-        ok, reply = self._send_receive_command("FAN_STATUS", self._parse_fan_status)
+        ok, reply = self._send_receive_command("FAN_STATUS", self._parse_fan_status, self._may_continue)
+        if ok is None:
+            return  # Yielded to pending darkness, no failed health reading.
         if not ok:
             self.gui_queue.put(ProbeResult(self, False, reply))
             return
@@ -959,8 +1093,9 @@ class BoardConnection:
             driven = expected if expected is not None else percent
             self.observed_fan, self.observed_rpm = percent, pulses * self.RPM_PER_PULSE_PER_SECOND
             self.observed_at, self.observed_conn, self.observed_seq = now, self.conn_id, self._fan_ack_seq
-            self.stall_count = self.stall_count + 1 if driven > 0 and pulses == 0 else 0
-            if expected is None or fan_readback_consistent(expected, percent):
+            target_current = self.desired_fan == expected
+            self.stall_count = self.stall_count + 1 if target_current and driven > 0 and pulses == 0 else 0
+            if not target_current or expected is None or fan_readback_consistent(expected, percent):
                 self._mismatch_seen = None; self.readback_suspect = False
             elif self._mismatch_seen == (expected, percent):
                 self.readback_suspect = True
@@ -1054,13 +1189,21 @@ class BoardConnection:
     def send_led_command(self, duty_values, board_idx):
         """Make these the board's desired LED values and send them (always sent once,
         even if the board already confirmed the same values)."""
+        if self.chamber_number is None or self.chamber_number >= TEMP_CHAMBER_START:
+            return
         with self.state_lock:
             self.desired_leds = tuple(int(v) for v in duty_values); self._force_leds = True
             self._gen_leds += 1
         self.request_sync(board_idx)
 
     def set_fan_speed_command(self, percentage, board_idx):
+        if self.chamber_number is None or self.chamber_number >= TEMP_CHAMBER_START:
+            return
         with self.state_lock:
+            if self.desired_fan != int(percentage):
+                self.stall_count = 0
+                self.readback_suspect = False
+                self._mismatch_seen = None
             self.desired_fan = int(percentage); self._force_fan = True
             self._gen_fan += 1
         self.request_sync(board_idx)
@@ -1135,6 +1278,8 @@ class LEDControlGUI:
         self.fan_speed_var = tk.StringVar(value="")
         self.fan_button_var = tk.StringVar(value="Turn Fans ON")
         self.fan_state_var = tk.StringVar(value="")
+        self.clock_ready = not needs_clock_check()
+        self.wall_offset = time.time() - time.monotonic()
         self.resume_scheduler = False  # start the scheduler after the first scan (it was running when saved)
         self.chamber_settings = {}  # chamber number -> applied settings (see Chamber Settings Model)
         self.channel_time_entries = {}
@@ -1169,12 +1314,16 @@ class LEDControlGUI:
         # --- Initialize GUI ---
         self.create_gui()
         load_problem = self.load_saved_settings()
-        self.initialize_port_cache() # Cache ports after GUI exists
+        if not os.environ.get(SIM_PORTS_ENV):
+            self.initialize_port_cache()
         self.process_gui_queue() # Start queue processing
         self.reconcile_timer = self.root.after(TIMINGS['reconcile'], self.reconcile_boards)
         self.scan_boards() # Start initial scan
         self.set_status("Ready.")
         if load_problem: self.raise_alert(load_problem)
+        if not self.clock_ready:
+            self._show_alerts()
+            self._watch_clock()
 
     def setup_styles(self):
         """Setup and cache TTK styles"""
@@ -1245,33 +1394,12 @@ class LEDControlGUI:
             log.error(f"Error initializing port cache: {e}")
 
     def load_chamber_mapping(self):
-        """Load the chamber to serial number mapping."""
-        self.chamber_mapping = {}
-        self.reverse_chamber_mapping = {}
         try:
-            if os.path.exists(SERIAL_MAPPING_FILE):
-                with open(SERIAL_MAPPING_FILE, 'r') as f:
-                    for line_num, line in enumerate(f, 1):
-                        line = line.strip()
-                        if not line or line.startswith('#'): continue
-                        match = SERIAL_MAPPING_PATTERN.match(line)
-                        if match:
-                            try:
-                                chamber_num = int(match.group(1))
-                                serial_num = match.group(2).strip()
-                                if not serial_num: raise ValueError("Serial number empty")
-                                self.chamber_mapping[serial_num] = chamber_num
-                                self.reverse_chamber_mapping[chamber_num] = serial_num
-                            except ValueError as ve: log.warning(f"Warn: Invalid mapping line {line_num}: '{line}' - {ve}")
-                self.set_status(f"Loaded mapping for {len(self.chamber_mapping)} chambers.")
-            else:
-                warning_msg = f"Chamber mapping file not found: {SERIAL_MAPPING_FILE}"
-                log.warning(warning_msg)
-                self.set_status(warning_msg, is_error=True)
-        except Exception as e:
-            error_msg = f"Error loading chamber mapping: {str(e)}"
-            self.set_status(error_msg, is_error=True)
-            log.error(error_msg)
+            self.reverse_chamber_mapping = read_mapping(SERIAL_MAPPING_FILE)
+        except (ValueError, OSError) as exc:
+            self.reverse_chamber_mapping = {}
+            self.raise_alert(f"Mapping invalid. All boards are read-only. Fix the mapping and restart. {exc}")
+        self.chamber_mapping = {sn: n for n, sn in self.reverse_chamber_mapping.items()}
 
     def create_gui(self):
         """Create the main GUI layout"""
@@ -1300,6 +1428,9 @@ class LEDControlGUI:
         right_controls.grid(column=2, row=0, sticky="e")
         ttk.Button(right_controls, text="Scan", command=self.scan_boards, width=8).pack(side=tk.LEFT, padx=5) # Shorter text
         ttk.Button(right_controls, text="Apply All", command=self.apply_all_settings, width=10).pack(side=tk.LEFT, padx=5) # Shorter text
+        if not self.clock_ready:
+            self.clock_button = ttk.Button(right_controls, text="Verify clock", command=self.verify_clock)
+            self.clock_button.pack(side=tk.LEFT, padx=5)
         # Alerts: problems someone must look at. Unlike the status bar, they stay until clicked.
         self.alert_label = tk.Label(top_control_frame, textvariable=self.alert_var, fg=self.cached_colors['error'],
                                     font=self.cached_fonts['subheader_small'], anchor=tk.W, justify=tk.LEFT,
@@ -1484,7 +1615,7 @@ class LEDControlGUI:
         for i, board in enumerate(self.boards):
             chamber_num = board.chamber_number
             serial_num = board.serial_number
-            if chamber_num is not None: self.chamber_to_board_idx[chamber_num] = i
+            if chamber_num is not None and chamber_num < TEMP_CHAMBER_START: self.chamber_to_board_idx[chamber_num] = i
             if serial_num is not None: self.serial_to_board_idx[serial_num] = i
             configured = chamber_num in self.chamber_settings
             shown = self.chamber_settings.get(chamber_num) or default_chamber_settings()  # what the screen starts with
@@ -1555,8 +1686,15 @@ class LEDControlGUI:
             apply_button = ttk.Button(board_frame, text="Apply", command=lambda b=i: self.apply_board_settings(b))
             apply_button.grid(row=NUM_LED_CHANNELS, column=0, pady=(8, 4), sticky="ew")
 
+            if chamber_num >= TEMP_CHAMBER_START:
+                apply_button.state(["disabled"])
+                for channel in LED_CHANNEL_NAMES:
+                    for control in (self.led_entries[i, channel], self.channel_en_buttons[i, channel],
+                                    self.channel_time_entries[i, channel, "on"], self.channel_time_entries[i, channel, "off"]):
+                        control.state(["disabled"])
+
             # Communication status line (updated as commands complete)
-            status_label = ttk.Label(board_frame, text="", font=font_small, anchor=tk.W)
+            status_label = ttk.Label(board_frame, text="", font=font_small, anchor=tk.W, wraplength=300)
             status_label.grid(row=NUM_LED_CHANNELS + 1, column=0, sticky="ew")
             self.board_status_labels[i] = status_label
             self.refresh_panel_status(i)
@@ -1566,6 +1704,8 @@ class LEDControlGUI:
         self.update_page_display()
 
     def panel_title(self, board, idx):
+        if board.chamber_number is not None and board.chamber_number >= TEMP_CHAMBER_START:
+            return f"Unmapped {board.chamber_number} · read-only"
         name = f"Chamber {board.chamber_number}" if board.chamber_number else f"Board {idx + 1}"
         if board.chamber_number not in self.chamber_settings: name += " (not set)"
         if self.panel_has_edits(idx): name += " · unapplied changes: press Apply"
@@ -1575,31 +1715,69 @@ class LEDControlGUI:
         try: self.board_frames[idx].config(text=self.panel_title(self.boards[idx], idx))
         except (IndexError, tk.TclError): pass
 
+    def _record_off(self):
+        try:
+            record_dark_hold(SETTINGS_FILE)
+        except OSError as error:
+            log.error(f"Could not record the independent OFF marker: {error}")
+
+    def _finish_off(self):
+        if not getattr(self, "off_pending", False):
+            return
+        if self.hold_writer.is_alive():
+            self.root.after(250, self._finish_off)
+        elif self.save_settings():
+            self.set_status(self.off_summary())
+
     def toggle_all_lights(self):
         """Toggle all lights on or off on all boards using master control."""
         if not self.boards: messagebox.showwarning("No Boards", "No boards available."); return
-        target_state_on = not self.master_on
-        if target_state_on:
-            unset = [str(b.chamber_number or i + 1) for i, b in enumerate(self.boards)
-                     if b.chamber_number not in self.chamber_settings]
-            if unset and not messagebox.askyesno(
-                    "Release All Lights OFF?",
-                    f"Chambers {', '.join(unset)} have no values in this app. All Lights OFF made them dark, "
-                    "and they will stay dark until you apply values to them.\n\nRelease All Lights OFF now?"):
-                self.set_status("All Lights OFF kept.")
-                return
-        self.master_on = target_state_on
-        self.master_button_var.set("All Lights OFF" if self.master_on else "All Lights ON")
-        status_msg = self.cmd_messages['lights_on'] if self.master_on else self.cmd_messages['lights_off']
-        self.set_status(status_msg + "...")
-        # OFF darkens every chamber. ON restores chambers that have settings; a chamber
-        # the app has never been given values for is not sent zeros.
+        if self.master_on:
+            # Never refuse darkness because settings storage failed.
+            self.master_on = False
+            self.master_button_var.set("All Lights ON")
+            # Revoke outstanding light requests before waiting on storage.
+            for board in self.boards:
+                if board.chamber_number < TEMP_CHAMBER_START:
+                    board.clear_led_request()
+            self.off_pending = True
+            self.retry_hold = True
+            # Usually the marker is durable before dispatch. Bound the wait so a
+            # blocked filesystem cannot hold up sending zero duty to the boards.
+            self.hold_writer = threading.Thread(target=self._record_off, daemon=True, name="OffMarker")
+            try:
+                self.hold_writer.start()
+                self.hold_writer.join(timeout=0.1)
+            except RuntimeError as error:
+                log.error(f"Cannot start marker writer: {error}")
+            self.restore_light_outputs()
+            self._finish_off()
+            return
+        warning = self.release_warning(self.chamber_settings)
+        if warning and not messagebox.askyesno("Release All Lights OFF?", warning):
+            self.set_status("All Lights OFF kept.")
+            return
+        if not self.save_settings(master=True):
+            return
+        self.master_on = True
+        self.master_button_var.set("All Lights OFF")
         self.restore_light_outputs()
-        self.save_settings()
+        self.set_status("Released All Lights OFF for mapped chambers.")
+
+    def release_warning(self, chambers):
+        unset = [str(b.chamber_number) for b in self.boards
+                 if b.chamber_number < TEMP_CHAMBER_START and b.chamber_number not in chambers]
+        if not unset:
+            return ""
+        return (f"Chambers {', '.join(unset)} have no applied values. Those that received OFF "
+                "will stay dark until you apply values. Offline boards may still have their own values. "
+                "Release All Lights OFF now?")
 
     def restore_light_outputs(self):
         targets = []
         for i, board in enumerate(self.boards):
+            if board.chamber_number >= TEMP_CHAMBER_START:
+                continue
             if not self.master_on or board.chamber_number in self.chamber_settings:
                 targets.append(i)
             else:
@@ -1607,27 +1785,122 @@ class LEDControlGUI:
         if targets:
             log.info(f"Sending saved settings to chambers {[self.boards[i].chamber_number for i in targets]}")
             self.apply_settings_to_multiple_boards(targets)
+        if hasattr(self, "alert_var"):
+            self._show_alerts()
 
-    def toggle_scheduler(self):
-        """Enable or disable the scheduler globally."""
+    def off_summary(self):
+        """An acknowledgement covers only the current request on a live connection."""
+        total = acknowledged = 0
+        missing, pending, excluded = [], [], []
+        for board in self.boards:
+            n = board.chamber_number
+            if n is None or n >= TEMP_CHAMBER_START:
+                excluded.append(str(board.serial_number))
+                continue
+            total += 1
+            with board.state_lock:
+                if not board.present:
+                    missing.append(str(n))
+                elif (board.is_connected and board.confirmed_leds == ZERO_DUTY_CYCLES
+                      and board._ack_led_gen == board._gen_leds):
+                    acknowledged += 1
+                else:
+                    pending.append(str(n))
+        parts = [f"OFF requested. {acknowledged}/{total} mapped boards acknowledged."
+                 if total else "OFF requested. No mapped boards available."]
+        for label, values in (("Disconnected", missing), ("Unconfirmed", pending),
+                              ("Unmapped, excluded", excluded)):
+            if values:
+                parts.append(label + ": " + ", ".join(values) + ".")
+        return " ".join(parts + ["Verify darkness physically."])
+
+    def _watch_clock(self):
+        if self.clock_ready:
+            offset = time.time() - time.monotonic()
+            if abs(offset - self.wall_offset) > 5:
+                log.warning("Clock changed. Scheduler running=%s", self.scheduler_running)
+                if self.scheduler_running:
+                    self._run_schedule_check()
+            self.wall_offset = offset
+            self.root.after(2000, self._watch_clock)
+            return
+
+        def check():
+            ready = clock_synchronised()
+            self.gui_queue.put(RunOnMain(lambda: self._clock_result(ready)))
+        threading.Thread(target=check, name="ClockCheck", daemon=True).start()
+
+    def verify_clock(self):
+        """Manual approval lasts only for this application session."""
+        if self.clock_ready:
+            return
+        offset = time.time() - time.monotonic()
+        stamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S") + time.strftime(" %Z %z")
+        approved = messagebox.askyesno("Verify clock for this session",
+            f"Pi local date and time: {stamp}\n\nCompare the date, time and zone with a trusted "
+            "clock. Confirming applies pending scheduled lighting now, even if the scheduler "
+            "is stopped. All Lights OFF still takes priority.\n\nIs this clock correct?",
+            default="no")
+        if approved and not self.clock_ready:
+            if abs(time.time() - time.monotonic() - offset) > 5:
+                self.raise_alert("Clock moved during verification. Check it again.")
+                return
+            log.warning("Clock verified manually for this session by uid=%s at %s",
+                        getattr(os, "getuid", lambda: "unknown")(), stamp)
+            self._accept_clock()
+
+    def _accept_clock(self):
+        self.clock_ready = True
+        self.wall_offset = time.time() - time.monotonic()
+        if hasattr(self, "clock_button"):
+            self.clock_button.pack_forget()
+        self._show_alerts()
+        self._restore_timed_outputs()
         if self.scheduler_running:
-            self.scheduler_running = False
-            self.scheduler_button_var.set("Start Scheduler")
-            self.set_status(self.cmd_messages['scheduler_stop'])
-            if self.adaptive_check_timer: self.root.after_cancel(self.adaptive_check_timer)
-            self.adaptive_check_timer = None
-            log.info("Scheduler stopped.")
-            self.save_settings()
-        else:
-            # Apply and master controls may have changed outputs while stopped.
-            # Re-evaluate every enabled channel on the first tick after a start.
+            self._run_schedule_check()
+
+    def _clock_result(self, ready):
+        # A manual verification can complete while a system check is in flight.
+        if not self.clock_ready:
+            if ready:
+                log.info("Clock synchronised. Evaluating scheduled chambers.")
+                self._accept_clock()
+            elif time.monotonic() - self.clock_wait_start >= 120 and not self.clock_overdue:
+                self.clock_overdue = True
+                log.error("Clock unverified for two minutes. Operator verification required.")
+                self._show_alerts()
+        self.root.after(2000 if self.clock_ready else 5000, self._watch_clock)
+
+    def _restore_timed_outputs(self):
+        if self.master_on:
+            self.apply_settings_to_multiple_boards([
+                i for i, b in enumerate(self.boards)
+                if self.has_schedule(self.chamber_settings.get(b.chamber_number))])
+
+    @staticmethod
+    def has_schedule(cfg):
+        return bool(cfg and any(row["enabled"] for row in cfg["schedule"].values()))
+
+    def toggle_scheduler(self, persist=True):
+        """An explicit restart re-evaluates enabled channels, even after a long stop."""
+        if persist and not self.save_settings(running=not self.scheduler_running):
+            return
+        self.scheduler_running = not self.scheduler_running
+        if self.scheduler_running:
             self.last_schedule_state.clear()
-            self.scheduler_running = True
             self.scheduler_button_var.set("Stop Scheduler")
             self.set_status(self.cmd_messages['scheduler_start'])
             log.info("Scheduler started.")
-            self.save_settings()
-            self.schedule_check() # Start first check
+            self.schedule_check()
+        else:
+            self.scheduler_button_var.set("Start Scheduler")
+            self.set_status(self.cmd_messages['scheduler_stop'])
+            if self.adaptive_check_timer:
+                self.root.after_cancel(self.adaptive_check_timer)
+            self.adaptive_check_timer = None
+            log.info("Scheduler stopped.")
+            for frame in getattr(self, "channel_schedule_frames", {}).values():
+                frame.config(style="ScheduleBase.TFrame")
 
     def start_scheduler(self):
         """Start the scheduler if not already running."""
@@ -1645,6 +1918,8 @@ class LEDControlGUI:
     def _run_schedule_check(self):
         """Check every enabled channel schedule and re-apply boards whose state changed.
         At most 16 boards x 6 channels, so it is cheap enough for the main thread."""
+        if not getattr(self, "clock_ready", True):
+            return
         current_dt = datetime.now()
         current_time_hhmm = current_dt.strftime("%H:%M")
         min_diff = float('inf')
@@ -1667,10 +1942,10 @@ class LEDControlGUI:
                     prev_active = self.last_schedule_state.get(cache_key, {}).get("active")
                     if prev_active is None or prev_active != active:
                         self.last_schedule_state[cache_key] = {"active": active, "last_check": current_dt}
-                        self.gui_queue.put(SchedulerUpdate(board_idx, cn, active))
+                        self._shade_schedule(board_idx, cn, active)
                         boards_to_update.add(board_idx)
                 except Exception as e: log.error(f"Err schedule {board_idx}-{cn}: {e}")
-        if boards_to_update: self.apply_settings_to_multiple_boards(sorted(boards_to_update))
+        if boards_to_update: self.apply_settings_to_multiple_boards(sorted(boards_to_update), automatic=True)
         self.scheduler_check_interval = self.calculate_adaptive_interval(min_diff)
 
     def calculate_adaptive_interval(self, min_time_diff_minutes):
@@ -1689,6 +1964,7 @@ class LEDControlGUI:
         self.background_operations['scan'] = True
         boards_to_disconnect = self.boards
         self.boards = []
+        self._show_alerts()
         for number in [c for c in self.chamber_settings if c >= TEMP_CHAMBER_START]:
             del self.chamber_settings[number]  # temporary IDs may go to a different board next scan
         self._clear_gui_elements()
@@ -1735,7 +2011,9 @@ class LEDControlGUI:
     def detect_xiao_boards(self):
         """Detect connected XIAO boards and assign chamber numbers."""
         results = []
-        try: board_ports = list_board_ports()
+        try: board_ports = self._operating_ports()
+        except ValueError as e:
+            raise ValueError(f"Cannot identify boards safely: {e}") from e
         except Exception as e:
             log.error(f"Error listing ports: {e}")
             self.gui_queue.put(StatusUpdate(f"Error listing ports: {e}", True))
@@ -1786,6 +2064,8 @@ class LEDControlGUI:
         if not self.boards: messagebox.showwarning("No Boards", "No boards available."); return
         ready, problems, not_set = [], [], []
         for i, board in enumerate(self.boards):
+            if board.chamber_number >= TEMP_CHAMBER_START:
+                continue
             outcome, message, cfg = self.read_panel(i)
             if outcome == "ok": ready.append((i, cfg))
             elif outcome == "error": problems.append(message)
@@ -1797,41 +2077,64 @@ class LEDControlGUI:
                                  "\n".join(problems) + "\n\nTimes must be four digits (HHMM). Nothing was "
                                  "applied, saved or sent to any chamber.")
             return
+        candidate = dict(self.chamber_settings)
+        candidate.update((self.boards[i].chamber_number, cfg) for i, cfg in ready)
+        if not self.save_settings(chambers=candidate):
+            return
         for i, cfg in ready:
             self.commit_panel(i, cfg)
             self.boards[i].reset_readback_watch()
         self.restore_light_outputs()
-        self.save_settings()
         if not_set:
             log.info(f"Apply All left chambers {', '.join(not_set)} alone: not set")
             self.set_status(f"Applied. Not set, left alone: chambers {', '.join(not_set)}")
 
-    def apply_settings_to_multiple_boards(self, board_indices):
+    def apply_settings_to_multiple_boards(self, board_indices, *, automatic=False):
         """Send each board what its applied settings call for right now (schedules and
         the master switch included). Never reads the screen. Serial I/O runs on each
         board's own thread."""
-        current_time = datetime.now().strftime("%H:%M")
+        now = datetime.now()
+        current_time = now.strftime("%H:%M")
         for idx in board_indices:
             if not 0 <= idx < len(self.boards):
                 continue
             board = self.boards[idx]
-            duties = compute_duties(self.chamber_settings.get(board.chamber_number), current_time, self.master_on)
+            cfg = self.chamber_settings.get(board.chamber_number)
+            if board.chamber_number >= TEMP_CHAMBER_START:
+                continue
+            if self.master_on and not getattr(self, "clock_ready", True) and self.has_schedule(cfg):
+                board.clear_led_request()
+                self._show_alerts()
+                self.refresh_panel_status(idx)
+                continue
+            if cfg:
+                self._record_windows(idx, cfg, now)
+            duties = compute_duties(cfg, current_time, self.master_on)
+            if automatic:
+                with board.state_lock:
+                    if (board.is_connected and board.desired_leds == tuple(duties)
+                            and board.confirmed_leds == tuple(duties) and not board._force_leds):
+                        continue
             board.send_led_command(duties, idx)
+        if not getattr(self, "clock_ready", True):
+            self._show_alerts()
 
     def apply_board_settings(self, board_idx):
         """Apply button: commit this chamber's screen values, then send them."""
         if board_idx >= len(self.boards): messagebox.showerror("Error", f"Invalid board index: {board_idx}"); return
-        outcome, problem = self.commit_screen_to_settings(board_idx)
+        outcome, problem, cfg = self.read_panel(board_idx)
         if outcome == "not set":
             messagebox.showerror("Cannot apply", problem); return
         if outcome == "error":
             messagebox.showerror("Cannot apply", problem + "\n\nTimes must be four digits (HHMM). Nothing was sent.")
             return
         chamber = self.boards[board_idx].chamber_number or (board_idx + 1)
+        if not self.save_settings(chambers={**self.chamber_settings, chamber: cfg}):
+            return
+        self.commit_panel(board_idx, cfg)
         self.boards[board_idx].reset_readback_watch()
         self.set_status(f"Applying settings to Chamber {chamber}...")
         self.apply_settings_to_multiple_boards([board_idx])
-        self.save_settings()
 
     def commit_screen_to_settings(self, board_idx):
         """Copy one chamber's intensities, schedule times and En boxes from the screen
@@ -1846,23 +2149,33 @@ class LEDControlGUI:
 
     def commit_panel(self, board_idx, cfg):
         self.chamber_settings[self.boards[board_idx].chamber_number] = cfg
-        # The value sent now already follows each schedule; record each window's state so
-        # the scheduler's next check sends only a real transition, not the same value again.
-        now = datetime.now()
-        for channel, sched in cfg["schedule"].items():
-            if sched["enabled"]:
-                active = time_in_window(now.strftime("%H:%M"), sched["on_time"], sched["off_time"])
-                self.last_schedule_state[(board_idx, channel)] = {"active": active, "last_check": now}
-            else:
-                self.last_schedule_state.pop((board_idx, channel), None)
         for channel in LED_CHANNEL_NAMES:
             self.refresh_edit_colours(board_idx, channel)
         self.refresh_panel_title(board_idx)
+
+    def _shade_schedule(self, idx, channel, active):
+        frame = getattr(self, "channel_schedule_frames", {}).get((idx, channel))
+        if frame is not None:
+            style = "ScheduleBase" if active is None else ("ActiveSchedule" if active else "InactiveSchedule")
+            frame.config(style=style + ".TFrame")
+
+    def _record_windows(self, idx, cfg, now):
+        """Cache and shade from the same instant used to compute the command."""
+        for channel, row in cfg["schedule"].items():
+            active = None
+            if row["enabled"] and getattr(self, "scheduler_running", False) and getattr(self, "clock_ready", True):
+                active = time_in_window(now.strftime("%H:%M"), row["on_time"], row["off_time"])
+                self.last_schedule_state[idx, channel] = {"active": active, "last_check": now}
+            else:
+                self.last_schedule_state.pop((idx, channel), None)
+            self._shade_schedule(idx, channel, active)
 
     def read_panel(self, board_idx):
         """Check one panel without changing anything. Returns (outcome, message, settings)
         with outcome "ok", "not set" or "error" as for commit_screen_to_settings."""
         chamber = self.boards[board_idx].chamber_number
+        if chamber >= TEMP_CHAMBER_START:
+            return "error", "Unmapped board is read-only", None
         configured = chamber in self.chamber_settings
         intensity, schedule, problems, blank = {}, {}, [], []
         for channel in LED_CHANNEL_NAMES:
@@ -2012,12 +2325,16 @@ class LEDControlGUI:
         typed = self.fan_speed_var.get().strip()
         unapplied = typed and typed != ("" if self.fan_on_speed is None else str(self.fan_on_speed))
         if self.fan_mode == "on":
+            if not self.save_settings(fan={"enabled": False, "speed": self.fan_on_speed}):
+                return
             self.set_fan_state("off", self.fan_on_speed)
             self.set_status("Turning fans OFF...")
         else:
             if self.fan_on_speed is None:
                 messagebox.showwarning("No fan speed", "No fan speed has been applied yet.\n\n"
                                        "Enter a speed and press Apply Fans.")
+                return
+            if not self.save_settings(fan={"enabled": True, "speed": self.fan_on_speed}):
                 return
             self.set_fan_state("on", self.fan_on_speed)
             msg = f"Turning fans ON at {self.fan_on_speed}%..."
@@ -2029,7 +2346,6 @@ class LEDControlGUI:
             self.refresh_fan_entry_colour()
         log.info(f"Fans {'ON at ' + str(self.fan_on_speed) + '%' if self.fans_on else 'OFF'} (button)")
         self.restore_fan_outputs()
-        self.save_settings()
 
     def apply_fan_settings(self):
         """Apply Fans: the speed box becomes the fan setting. 0 turns the fans off and keeps
@@ -2041,6 +2357,8 @@ class LEDControlGUI:
         except ValueError:
             messagebox.showerror("Invalid Speed", "Enter a fan speed from 0 to 100 (0 turns the fans off)."); return
         if speed == 0:
+            if not self.save_settings(fan={"enabled": False, "speed": self.fan_on_speed or 0}):
+                return
             self.set_fan_state("off", self.fan_on_speed)
             self.set_status("Setting all fans OFF...")
         else:
@@ -2052,17 +2370,23 @@ class LEDControlGUI:
                 if answer is None: self.set_status("Fan change cancelled."); return
                 if answer: speed = FAN_START_MIN
                 else: log.warning(f"Fan speed {speed}% applied below the {FAN_START_MIN}% start threshold")
+            if not self.save_settings(fan={"enabled": True, "speed": speed}):
+                return
             self.set_fan_state("on", speed)
             self.set_status(f"Setting all fans to {speed}%...")
         log.info(f"Fans {'ON at ' + str(speed) + '%' if speed else 'OFF'} (Apply Fans)")
         self.restore_fan_outputs()
-        self.save_settings()
 
     def export_settings(self):
         """Export current settings to a JSON file"""
         if not self.boards: messagebox.showwarning("No Boards", "No boards to export."); return
         f_path = filedialog.asksaveasfilename(initialdir=DEFAULT_DOCUMENTS_PATH, defaultextension=".json", filetypes=[("JSON files", "*.json")], title="Save Settings")
         if not f_path: self.set_status("Export cancelled."); return
+        destination = os.path.realpath(f_path)
+        live = os.path.realpath(SETTINGS_FILE)
+        if destination == live or destination.startswith(live + "."):
+            messagebox.showerror("Export", "Choose a backup file outside the live settings files.")
+            return
         self.set_status(self.cmd_messages['export_start'])
         settings = self.settings_snapshot()
         threading.Thread(target=self._export_settings_worker, args=(f_path, settings), daemon=True).start()
@@ -2128,12 +2452,28 @@ class LEDControlGUI:
             else:
                 line = "All mapped fans: OFF" + (f" ({fan['speed']}% kept for Turn Fans ON)" if fan["speed"] else "")
             summary.append(line)
+        candidate = {**self.chamber_settings, **chambers}
+        if master and not self.master_on:
+            warning = self.release_warning(candidate)
+            if warning:
+                summary.append(warning)
         summary.append("Send to boards now?")
         if not messagebox.askyesno("Send Imported Settings", "\n".join(summary)):
             self.set_status("Import cancelled.")
             return
 
+        if fan is not None and not fan["enabled"] and not fan["speed"] and self.fan_on_speed:
+            fan = dict(fan, speed=self.fan_on_speed)
+        if not self.save_settings(chambers=candidate, master=master, running=running, fan=fan):
+            return
         self.keep_import_copy(file_path)
+        starting = running and not self.scheduler_running
+        if starting:
+            self.last_schedule_state.clear()
+            self.scheduler_running = True
+            self.scheduler_button_var.set("Stop Scheduler")
+        elif running is False and self.scheduler_running:
+            self.toggle_scheduler(persist=False)
         self.chamber_settings.update(chambers)
         for number, cfg in chambers.items():
             idx = self.chamber_to_board_idx[number]
@@ -2152,10 +2492,9 @@ class LEDControlGUI:
             self.adopt_fan_document(fan)
             self.restore_fan_outputs()
         self.set_status(f"Imported {os.path.basename(file_path)}.")
-        if running is not None and running != self.scheduler_running:
-            self.toggle_scheduler()  # also saves the complete import
-        else:
-            self.save_settings()
+        if starting:
+            self.schedule_check()
+            log.info("Scheduler started.")
 
     def raise_alert(self, text):
         """Show a problem that needs a person until someone clicks it away. Logged once."""
@@ -2166,13 +2505,33 @@ class LEDControlGUI:
 
     def clear_alerts(self):
         if self.alerts: log.info(f"Alerts dismissed by the operator: {len(self.alerts)}")
-        self.alerts = []
+        self.alerts = [a for a in self.alerts if a == getattr(self, "save_warning", None)]
         self._show_alerts()
 
     def _show_alerts(self):
+        notices = []
+        if getattr(self, "hold_writer", None) and self.hold_writer.is_alive():
+            notices.append("OFF save pending. Restart could restore light. Do not restart.")
+        if getattr(self, "durability_warning", False):
+            notices.append("Settings replaced. Power-loss recovery uncertain. Check storage and save again.")
+        if getattr(self, "usb_warning", ""):
+            notices.append(self.usb_warning)
+        if not getattr(self, "master_on", True):
+            notices.append(self.off_summary())
+        if getattr(self, "marker_pending", False):
+            notices.append("Settings saved. OFF marker cleanup failed. Release blocked until cleared.")
+        if not getattr(self, "clock_ready", True):
+            held = [str(n) for n, cfg in sorted(self.chamber_settings.items())
+                    if self.master_on and self.has_schedule(cfg)]
+            extra = " Check time service or verify manually now." if self.clock_overdue else ""
+            waiting = " Previous light may persist in chambers " + ", ".join(held) + "." if held else ""
+            notices.append("Clock unverified." + waiting + extra)
+        if getattr(self, "save_warning", None):
+            notices.append(self.save_warning)
         if not self.alerts:
-            self.alert_var.set(""); return
-        shown = self.alerts[-3:]
+            self.alert_var.set("  |  ".join(notices))
+            return
+        shown = notices + [a for a in self.alerts[-3:] if a not in notices]
         more = f" (+{len(self.alerts) - 3} earlier, see the log)" if len(self.alerts) > 3 else ""
         self.alert_var.set("ATTENTION: " + "  |  ".join(shown) + more + "   [click to dismiss]")
 
@@ -2284,6 +2643,17 @@ class LEDControlGUI:
         """At startup: take over the saved settings (before the first scan).
         Returns a problem text for the status bar, or None."""
         loaded, problem, self.settings_writable = load_settings_file(SETTINGS_FILE)
+        if os.path.exists(off_marker(SETTINGS_FILE)):
+            self.master_on = False
+            self.master_button_var.set("All Lights ON")
+            self.off_pending = True
+            if loaded is not None:
+                loaded["master_on"] = False
+            elif problem:
+                # No automatic rewrite of a malformed document. Explicit operator
+                # action can save again if the original was successfully backed up.
+                self.retry_hold = False
+            problem = "Recovered All Lights OFF marker. Requesting OFF on mapped boards. " + (problem or "")
         if problem: log.error(problem)
         if loaded is None:
             if not problem: log.info(f"No saved settings yet ({SETTINGS_FILE}); boards are left as they are.")
@@ -2303,51 +2673,140 @@ class LEDControlGUI:
         return build_settings_document(self.chamber_settings, self.master_on, self.scheduler_running,
                                        self.fan_document())
 
-    def save_settings(self):
-        """Write the applied settings after every applied change. A failure raises one
-        alert per run of failures (a restart would bring back older settings)."""
-        if not getattr(self, "settings_writable", True):
-            if not getattr(self, "save_failing", False):
-                self.save_failing = True
-                self.raise_alert(f"Settings are not saved: {SETTINGS_FILE} could not be read or copied, so the "
-                                 "app does not save over it. Move it aside and restart.")
-            return
-        doc = self.settings_snapshot()
+    def _clear_hold_marker(self):
+        """Only called after a committed OFF snapshot. Cleanup can be retried alone."""
         try:
-            save_settings_file(SETTINGS_FILE, doc)
+            try:
+                os.unlink(off_marker(SETTINGS_FILE))
+            except FileNotFoundError:
+                pass
+            sync_directory(os.path.dirname(SETTINGS_FILE) or ".")
+        except OSError as error:
+            if not getattr(self, "marker_pending", False):
+                log.error(f"Settings saved with lights OFF, but marker cleanup failed: {error}")
+            self.marker_pending = True
+            self._show_alerts()
+            return False
+        self.marker_pending = False
+        self._show_alerts()
+        return True
+
+    def save_settings(self, *, chambers=None, master=None, running=None, fan=None):
+        """Persist a proposed change before committing it to the GUI or sending it.
+        The emergency OFF path also works when saving is impossible."""
+        if getattr(self, "hold_writer", None) and self.hold_writer.is_alive():
+            self.set_status("Change refused. OFF save still pending.", is_error=True)
+            return False
+        try:
+            if not getattr(self, "settings_writable", True):
+                raise OSError("Original file protected. Preserve it and restart before saving.")
+            # Release (including import) cannot publish a new snapshot until the
+            # old hold is committed and the independent latch has cleared.
+            if master is True and not self.master_on:
+                if getattr(self, "off_pending", False):
+                    if not self.save_settings() or self.off_pending:
+                        self.set_status("Release refused. OFF save is unconfirmed.", is_error=True)
+                        return False
+                if getattr(self, "marker_pending", False) and not self._clear_hold_marker():
+                    self.set_status("Release refused. OFF marker remains.", is_error=True)
+                    return False
+            doc = build_settings_document(
+                self.chamber_settings if chambers is None else chambers,
+                self.master_on if master is None else master,
+                self.scheduler_running if running is None else running,
+                self.fan_document() if fan is None else fan)
+            durable = save_settings_file(SETTINGS_FILE, doc)
+            self.durability_warning = durable is False
+            if hasattr(self, "alert_var"):
+                self._show_alerts()
+            if getattr(self, "off_pending", False) and not self.durability_warning:
+                self.off_pending = False
+                self._clear_hold_marker()
         except (OSError, TypeError, ValueError) as e:
             log.error(f"Could not save settings to {SETTINGS_FILE}: {e}")
-            self.set_status(f"Could not save settings: {e}", is_error=True)
-            if not getattr(self, "save_failing", False):
-                self.save_failing = True
-                self.raise_alert(f"Could not save settings ({e}). A restart now would use older settings.")
-            return
+            if getattr(self, "off_pending", False):
+                message = "OFF requested. Could not save. Check storage before restarting."
+                if not os.path.exists(off_marker(SETTINGS_FILE)):
+                    message += " No OFF marker! Restart could restore light."
+            else:
+                message = "Could not save. Change refused. Fix storage and apply again."
+            self.set_status(message, is_error=True)
+            if getattr(self, "save_warning", None) == message:
+                return False
+            self.alerts = [a for a in self.alerts if a != getattr(self, "save_warning", None)]
+            self.save_warning = message
+            self.save_failing = True
+            self.raise_alert(message)
+            return False
         if getattr(self, "save_failing", False):
             self.save_failing = False
+            self.alerts = [a for a in self.alerts if a != self.save_warning]
+            self.save_warning = None
+            self._show_alerts()
             log.info(f"Settings saved again: saving works again ({SETTINGS_FILE})")
+        return True
 
     def resume_boards(self):
         """After a scan (startup or rescan): send each chamber what it should have.
         Chambers with no saved settings are left alone, unless All Lights is OFF,
         which holds every chamber dark. The saved fan speed goes to every mapped
         chamber; unmapped boards (temporary IDs) get no fan command."""
+        starting = getattr(self, "resume_scheduler", False)
+        if starting:
+            self.resume_scheduler = False
+            self.scheduler_running = True
+            self.scheduler_button_var.set("Stop Scheduler")
+            log.info("Resuming the scheduler (it was running when settings were saved).")
         self.restore_light_outputs()
         self.restore_fan_outputs()
+        if starting:
+            self.schedule_check()
+            log.info("Scheduler started.")
 
     def reconcile_boards(self):
         """Every TIMINGS['reconcile'] ms: resend to any board that has not confirmed
         its desired values (a missed schedule change, a board that stopped answering).
         Confirmed boards get nothing, so their flash is not rewritten."""
         self.reconcile_timer = None
+        if (getattr(self, "off_pending", False) and not self.master_on
+                and getattr(self, "retry_hold", True) and getattr(self, "settings_writable", True)):
+            self.save_settings()
+        elif getattr(self, "marker_pending", False):
+            self._clear_hold_marker()
         if self.boards and not self.background_operations.get('inventory'):
             self.background_operations['inventory'] = True
             threading.Thread(target=self._check_inventory, args=(self.boards,), daemon=True).start()
         try: self.reconcile_timer = self.root.after(TIMINGS['reconcile'], self.reconcile_boards)
         except tk.TclError: pass  # window closed
 
+    def _operating_ports(self, boards=None):
+        safe, problems = partition_ports(list_board_ports())
+        if boards is not None:
+            known = {board.serial_number for board in boards}
+            problems.extend(f"Unmapped {sn} on {device}, scan to display"
+                            for device, sn in safe if sn not in known)
+        warning = "USB devices excluded. " + "; ".join(problems) if problems else ""
+        def report():
+            if boards is None or boards is self.boards:
+                self._set_usb_warning(warning)
+        self.gui_queue.put(RunOnMain(report))
+        return safe
+
+    def _set_usb_warning(self, warning):
+        if warning != getattr(self, "usb_warning", ""):
+            self.usb_warning = warning
+            if warning:
+                log.error(warning)
+            else:
+                log.info("USB identity conflict cleared.")
+            self._show_alerts()
+
     def _check_inventory(self, boards):
         try:
-            ports = {sn: device for device, sn in list_board_ports()}
+            ports = {sn: device for device, sn in self._operating_ports(boards)}
+        except ValueError as e:
+            ports = {}
+            self.gui_queue.put(RunOnMain(lambda msg=str(e): self.raise_alert(msg)))
         except Exception as e:
             log.warning(f"Could not check USB inventory: {e}")
             ports = None
@@ -2370,6 +2829,7 @@ class LEDControlGUI:
                     self.board_faults.pop(board, None)
                 # An observed disconnect may be a power cycle. Reconfirm on return.
                 with board.state_lock:
+                    board._reopen = True
                     board.confirmed_leds = board.confirmed_fan = None
             elif ports is not None and board.present and board.is_connected \
                     and ports.get(board.serial_number) not in (None, board.port):
@@ -2385,6 +2845,8 @@ class LEDControlGUI:
         # BoardConnection -> {"leds" | "fan" | "probe": Fault}. A failure is cleared only by
         # a success of the same kind: a LED command by a LED command, a check by a check.
         self.board_faults = {}
+        self.clock_overdue = False
+        self.clock_wait_start = time.monotonic()
         self._episodes = {}  # (BoardConnection, kind) -> time it began: alerts once per episode
 
     def _set_fault(self, board, kind, message, no_answer, text=None):
@@ -2417,23 +2879,23 @@ class LEDControlGUI:
         if not board.present:
             return "Disconnected, checking every 30 s", c['error']
         faults = self.board_faults.get(board, {})
-        no_answer = sorted((f for f in faults.values() if f.no_answer), key=lambda f: f.since)
-        if no_answer:
-            first = no_answer[0]
-            return first.text or f"Not responding since {clock_text(first.since)}, retrying", c['error']
         errors = []
         for kind, name in (("leds", "LED driver error"), ("fan", "Fan error"), ("probe", "Health check error")):
-            if kind in faults:
-                errors.append(f"{name} since {clock_text(faults[kind].since)}: {faults[kind].message}")
-        if errors:
-            if "leds" in faults and "fan" not in faults:
-                errors[0] += " (fan still set and checked)"
-            return "; ".join(errors)[:110], c['error']
+            fault = faults.get(kind)
+            if fault is None:
+                continue
+            if fault.no_answer:
+                errors.append(fault.text or f"Not responding since {clock_text(fault.since)}, retrying ({kind})")
+            else:
+                errors.append(f"{name} since {clock_text(fault.since)}: {fault.message[:45]}")
+            if kind == "leds":
+                errors.append("Spectrum unknown, check all channels")
         now = time.time()
         with board.state_lock:
             fan, rpm, seen = board.observed_fan, board.observed_rpm, board.observed_at
             current = seen is not None and board.observed_conn == board.conn_id and board.observed_seq == board._fan_ack_seq
-            fresh = current and now - seen <= HEALTH_FRESH_SECONDS
+            current = current and board.desired_fan == board.confirmed_fan and not board._force_fan
+            fresh = current and board.is_connected and 0 <= now - seen <= HEALTH_FRESH_SECONDS
             stalled, suspect, stopped = board.stall_count >= 2, board.readback_suspect, board.resends_stopped
             confirmed_fan, desired_fan, desired_leds = board.confirmed_fan, board.desired_fan, board.desired_leds
             leds_at = board.leds_acked_at
@@ -2443,12 +2905,22 @@ class LEDControlGUI:
                 (desired_leds is not None and desired_leds != board.confirmed_leds) or
                 (desired_fan is not None and desired_fan != confirmed_fan)))
         driven = confirmed_fan if confirmed_fan is not None else fan
-        if stalled:
-            return f"Fan reads 0 rpm at {driven}%: check fan or tach", c['warning']
+        warnings = []
         if stopped:
-            return "Fan readback keeps changing: automatic resends stopped. Check cable and power, then Apply", c['warning']
-        if suspect or (current and confirmed_fan is not None and not fan_readback_consistent(confirmed_fan, fan)):
-            return f"Fan reads {fan}%, not the {confirmed_fan}% sent: check board", c['warning']
+            warnings.append("Fan readback keeps changing: automatic resends stopped. Check cable and power, then Apply")
+        if fresh and "probe" not in faults:
+            if driven > 0 and rpm == 0:
+                warnings.append(f"Fan reads 0 rpm at {driven}%: " +
+                                ("check fan or tach" if stalled else "checking rotation"))
+            if suspect or (confirmed_fan is not None and not fan_readback_consistent(confirmed_fan, fan)):
+                warnings.append(f"Fan reads {fan}%, not the {confirmed_fan}% sent: check board")
+        if errors or warnings:
+            if errors and not warnings and not ("fan" in faults or "probe" in faults):
+                errors.append(f"Fan {fan}% {rpm} rpm at {clock_text(seen)}" if fresh else "Fan check pending")
+            return " · ".join(errors + warnings), c["error" if errors else "warning"]
+        if not getattr(self, "clock_ready", True) and self.master_on and self.has_schedule(
+                self.chamber_settings.get(board.chamber_number)):
+            return "Waiting for clock sync · light output unknown", c["warning"]
         if sending:
             return "Sending...", c['normal']
         if not fresh:
@@ -2456,6 +2928,8 @@ class LEDControlGUI:
                 return f"Health check overdue (last at {clock_text(seen)})", c['normal']
             return "Health check pending", c['normal']
         readout = f"fan {fan}% {rpm} rpm at {clock_text(seen)}"
+        if board.chamber_number >= TEMP_CHAMBER_START:
+            return "Read-only · " + readout, c["warning"]
         if not desired:
             configured = board.chamber_number in self.chamber_settings
             return ("No commands sent yet" if configured else "Not set: board keeps its own values") + " · " + readout, c['normal']
@@ -2471,6 +2945,8 @@ class LEDControlGUI:
         self.board_faults.pop(board, None)
 
     def refresh_panel_status(self, idx):
+        if not getattr(self, "master_on", True) and hasattr(self, "alert_var"):
+            self._show_alerts()
         label = self.board_status_labels.get(idx)
         if idx >= len(self.boards) or not label: return
         text, colour = self.panel_status(self.boards[idx])
@@ -2480,6 +2956,7 @@ class LEDControlGUI:
 
     def _record_failure(self, board, kind, message):
         """A failed command or check: no answer, or the board answered with an error."""
+        previous = self.board_faults.get(board, {}).get(kind)
         if message.startswith("Board not connected"):
             self.mark_not_present(board); return
         if message.startswith("Could not list"):
@@ -2491,6 +2968,11 @@ class LEDControlGUI:
             first = self._set_fault(board, kind, message[len("Board Error: "):], False)
         else:
             first = self._set_fault(board, kind, message, True)
+        # A transport timeout and a partial driver write are distinct events.
+        # The latter needs a lasting warning even while a timeout is already open.
+        if kind == "leds" and message.startswith("Board Error") and (first or previous.no_answer):
+            self.raise_alert(f"Chamber {board.chamber_number}: LED update failed. Spectrum may be partial. "
+                             "Verify all six channels after recovery.")
         if first and kind == "probe":
             log.warning(f"[{board.label}] health check failed: {message}")
 
@@ -2553,10 +3035,6 @@ class LEDControlGUI:
                     if action.error: messagebox.showerror("Scan Error", action.error); self.set_status(f"Scan Error: {action.error}", True)
                     self.create_board_frames() # Recreate GUI
                     self.resume_boards()
-                    if self.resume_scheduler:
-                        self.resume_scheduler = False
-                        log.info("Resuming the scheduler (it was running when settings were saved).")
-                        self.start_scheduler()
                     if not action.error:
                         missing = [str(b.chamber_number) for b in self.boards if not b.present]
                         summary = f"Scan complete: Found {len(self.boards) - len(missing)} board(s)."
@@ -2573,13 +3051,6 @@ class LEDControlGUI:
                     else: # Error
                         messagebox.showerror(f"{op} Error", f"Error: {action.message}")
                         self.set_status(f"{op} error: {action.message}", True)
-                elif isinstance(action, SchedulerUpdate):
-                    idx, cn, active = action.board_idx, action.channel_name, action.active
-                    frame = self.channel_schedule_frames.get((idx, cn))  # shade the schedule box: green on, red off
-                    try:
-                        if frame and frame.winfo_exists():
-                            frame.config(style='ActiveSchedule.TFrame' if active else 'InactiveSchedule.TFrame')
-                    except tk.TclError: pass
                 # --- End Handle Actions ---
                 self.gui_queue.task_done()
         except queue.Empty: pass

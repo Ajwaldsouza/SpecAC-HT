@@ -7,6 +7,7 @@ as int(percent / 100 * 4095), independently of the app.
 Run from the repository root:
     python3 -m unittest discover host/tests
 """
+from pathlib import Path
 import unittest
 from unittest.mock import patch
 
@@ -212,7 +213,7 @@ class NoStaleRetransmission(unittest.TestCase):
         self.during_retry(("leds", [0] * 6))
         self.board.send_led_command([500] * 6, 0); self.rig.pump(app)
         self.assertEqual(app.board_faults.get(self.board, {}), {})
-        log = open(self.rig.tmp + "/app.log").read()
+        log = (Path(self.rig.tmp) / "app.log").read_text()
         self.assertIn("superseded", log)
         self.assertNotIn("result=FAILED", log)
 
@@ -409,7 +410,7 @@ class StatusTellsTheTruth(unittest.TestCase):
         fw.status_reply = None
         self.rig.inventory(self.app)
         self.assertGreen()
-        self.assertIn("cleared at", open(self.rig.tmp + "/app.log").read())
+        self.assertIn("cleared at", (Path(self.rig.tmp) / "app.log").read_text())
 
     def test_led_driver_error_is_shown_while_the_fan_works(self):
         self.rig.fw(self.board).i2c_ok = False
@@ -498,7 +499,7 @@ class SavedSettingsAreReadOneWay(unittest.TestCase):
         self.rig.clock[0] = gui.datetime(2026, 12, 17, 21, 5)
         self.startup("{broken two")
         self.startup("{broken three")  # same second as the one before
-        kept = [open(os.path.join(self.rig.tmp, f)).read() for f in self.backups()]
+        kept = [(Path(self.rig.tmp) / f).read_text() for f in self.backups()]
         self.assertEqual(sorted(kept), ["{broken one", "{broken three", "{broken two"])
 
     def test_only_the_newest_20_copies_are_kept(self):
@@ -507,31 +508,31 @@ class SavedSettingsAreReadOneWay(unittest.TestCase):
             self.startup("{broken %d" % i)
         kept = self.backups()
         self.assertEqual(len(kept), 20)
-        self.assertEqual(open(os.path.join(self.rig.tmp, kept[0])).read(), "{broken 3")
+        self.assertEqual((Path(self.rig.tmp) / kept[0]).read_text(), "{broken 3")
 
     def test_partial_file_is_copied_before_it_can_be_saved_over(self):
         doc = self.doc(chamber_2={"intensity": {}})
         loaded, problem, writable = self.startup(doc)
         self.assertEqual(set(loaded["chambers"]), {1}); self.assertTrue(writable)
         (copy,) = self.backups()
-        self.assertIn("chamber_2", json.load(open(os.path.join(self.rig.tmp, copy))))
+        self.assertIn("chamber_2", json.loads((Path(self.rig.tmp) / copy).read_text()))
         self.assertIn(copy, problem)
 
     def test_no_copy_means_nothing_loaded_and_nothing_saved(self):
         doc = self.doc(chamber_2={"intensity": {}})
         self.write(doc)
-        before = open(self.path, "rb").read()
+        before = Path(self.path).read_bytes()
         board = self.rig.board(1)
         app = self.rig.app([board])
         app.master_button_var = Var()
-        with patch.object(gui.shutil, "copy2", side_effect=OSError("disk full")):
+        with patch.object(gui.shutil, "copyfileobj", side_effect=OSError("disk full")):
             problem = app.load_saved_settings()
         self.assertEqual(app.chamber_settings, {})
         self.assertIn("could not be made", problem)
         app.resume_boards(); self.rig.pump(app)
         self.assertEqual(self.rig.lines(), [])
         app.save_settings()
-        self.assertEqual(open(self.path, "rb").read(), before)
+        self.assertEqual(Path(self.path).read_bytes(), before)
         self.assertTrue(any("not save" in a for a in app.alerts))
 
     def test_a_failed_save_raises_one_alert_until_saving_works_again(self):
@@ -541,7 +542,7 @@ class SavedSettingsAreReadOneWay(unittest.TestCase):
         self.assertEqual(len([a for a in app.alerts if "save" in a.lower()]), 1)
         app.clear_alerts()
         app.save_settings()
-        self.assertIn("saving works again", open(self.rig.tmp + "/app.log").read())
+        self.assertIn("saving works again", (Path(self.rig.tmp) / "app.log").read_text())
         with patch.object(gui, "save_settings_file", side_effect=OSError("read-only file system")):
             app.save_settings()
         self.assertEqual(len([a for a in app.alerts if "save" in a.lower()]), 1)
@@ -600,9 +601,11 @@ class Preflight(unittest.TestCase):
         import subprocess, sys, tempfile
         tool = os.path.join(gui.PROJECT_ROOT, "tools", "preflight.py")
         mapping = os.path.join(self.aux, "map.txt")
-        with open(mapping, "w") as f: f.write("1:SNA\n2:SNB\n3:SNC\n")
+        with open(mapping, "w") as f:
+            for i in range(1, 17):
+                print(f"{i}:SN{i}", file=f)
         ports = os.path.join(self.aux, "ports.json")
-        with open(ports, "w") as f: json.dump({"boards": [{"serial": "SNA", "device": "/dev/x1"}]}, f)
+        with open(ports, "w") as f: json.dump({"boards": [{"serial": f"SN{i}", "device": f"/dev/x{i}"} for i in range(1, 17)]}, f)
         env = dict(os.environ, SPECAC_SIM_PORTS=ports)
         done = subprocess.run([sys.executable, "-B", tool, "--data", data, "--mapping", mapping, *extra],
                               capture_output=True, text=True, env=env)
@@ -632,7 +635,7 @@ class Preflight(unittest.TestCase):
         self.assertEqual(code, 2, out)
         self.assertIn("chamber  1: " + setall(WHITE=70) + "; FAN_SET 35", out)
         self.assertIn("chamber  2: FAN_SET 35", out)
-        self.assertIn("mapped but not listed now: chambers [2, 3]", out)
+        self.assertIn("mapped chambers present: [1, 2, 3", out)
         code, out = self.run_tool(self.data, "--time", "12:00")
         self.assertIn("chamber  1: " + setall(WHITE=70, RED=40), out)
         self.assertEqual(self.listing(), before)  # nothing written

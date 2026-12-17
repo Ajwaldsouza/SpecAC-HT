@@ -23,13 +23,7 @@ import led_control_gui as gui  # noqa: E402  (no side effects at import: no wind
 
 
 def mapped_chambers(path):
-    chambers = set()
-    with open(path, encoding="utf-8") as f:
-        for line in f:
-            match = gui.SERIAL_MAPPING_PATTERN.match(line.strip())
-            if match and match.group(2).strip():
-                chambers.add(int(match.group(1)))
-    return chambers
+    return set(gui.read_mapping(path, complete=False))
 
 
 def minutes(hhmm):

@@ -7,7 +7,7 @@ run left behind. This tool opens no serial port and writes nothing. It reads the
 folder the app would use and prints:
   - whether settings.json exists and whether the app would load it;
   - the app-wide switches, the fan setting and the chambers in it;
-  - the exact commands the app would send at start, now, per mapped chamber
+  - the intended outputs at this time after clock approval, per mapped chamber
     (worked out here from the file, independently of the app's own code);
   - earlier copies of bad settings files and the imports folder;
   - the chamber mapping file against the boards listed on USB now.
@@ -17,10 +17,10 @@ folder the app would use and prints:
 --data     data folder (default: the app's, ~/Documents/SpecAC-HT)
 --time     the clock time to evaluate (default: now)
 --mapping  serial mapping file (default: microcontroller/microcontroller_serial.txt)
-Exit status: 0 = no settings file (a first start sends nothing),
+Exit status: 0 = all 16 USB identities match and there is no saved state,
              2 = a settings file exists: read what it would send, then move it aside
                  or accept it,
-             1 = error.
+             1 = invalid mapping, USB inventory or other error.
 """
 import argparse
 import os
@@ -57,16 +57,6 @@ def setall(cfg, now, master_on):
     return "SETALL " + " ".join(str(v) for v in values)
 
 
-def read_mapping(path):
-    mapping = {}
-    with open(path, encoding="utf-8") as f:
-        for line in f:
-            match = gui.SERIAL_MAPPING_PATTERN.match(line.strip())
-            if match and match.group(2).strip():
-                mapping[int(match.group(1))] = match.group(2).strip()
-    return mapping
-
-
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--data", default=gui.DATA_DIR)
@@ -76,8 +66,8 @@ def main(argv=None):
     if not re.fullmatch(r"([01][0-9]|2[0-3]):[0-5][0-9]", args.time):
         print(f"--time must be HH:MM, not {args.time!r}"); return 1
     try:
-        mapping = read_mapping(args.mapping)
-    except OSError as e:
+        mapping = gui.read_mapping(args.mapping)
+    except (OSError, ValueError) as e:
         print(f"Cannot read the mapping file {args.mapping}: {e}"); return 1
     now = args.time
     path = os.path.join(args.data, "settings.json")
@@ -85,18 +75,27 @@ def main(argv=None):
     print(f"Mapping file: {args.mapping} ({len(mapping)} chambers)")
 
     try:
-        listed = {sn: device for device, sn in gui.list_board_ports()}
-    except Exception as e:  # listing only reads USB descriptors; never fatal here
-        listed = None
+        listed = {sn: device for device, sn in gui.unique_ports(gui.list_board_ports())}
+    except Exception as e:
+        listed = {}
         print(f"USB boards: could not list them ({e})")
-    if listed is not None:
+    if not listed:
+        print("No chamber boards detected.")
+    if listed:
         here = sorted(n for n, sn in mapping.items() if sn in listed)
         missing = sorted(n for n, sn in mapping.items() if sn not in listed)
         unknown = sorted(sn for sn in listed if sn not in mapping.values())
         print(f"USB boards: {len(listed)} listed; mapped chambers present: {here or 'none'}")
         if missing: print(f"  mapped but not listed now: chambers {missing}")
-        if unknown: print(f"  listed but not in the mapping (they get temporary IDs, no commands): {unknown}")
+        if unknown: print(f"  listed but not in the mapping (they get temporary IDs, read-only): {unknown}")
 
+    inventory_ok = set(listed) == set(mapping.values())
+    if not inventory_ok:
+        print("STOP: USB identities do not match the mapping. Resolve before migration.")
+    held = os.path.exists(gui.off_marker(path))
+    if held:
+        print("OFF marker found. Startup will hold ALL MAPPED LIGHTS OFF, even without a settings file.")
+        print("Resolve the interrupted OFF save before proceeding. Do not discard the marker.")
     folder = args.data
     if os.path.isdir(folder):
         copies = sorted(f for f in os.listdir(folder) if f.startswith("settings.json.bad"))
@@ -108,18 +107,22 @@ def main(argv=None):
     print()
     if not os.path.exists(path):
         print(f"No settings file ({path}).")
-        print("A first start loads nothing and sends nothing: every board keeps its own values.")
-        return 0
+        if held:
+            return 2 if inventory_ok else 1
+        print("A first start loads nothing and sends nothing that changes an output.")
+        return 0 if inventory_ok else 1
 
     try:
         with open(path, encoding="utf-8") as f:
             parsed = gui.parse_settings_document(gui.read_settings_text(f.read()), startup=True)
     except (OSError, ValueError) as e:
         print(f"A settings file exists but the app would NOT load it: {e}")
-        print("At start the app would copy it to settings.json.bad-<time>, load nothing and send nothing.")
+        print("At start the app will try to preserve a timestamped copy and skip this document.")
         print("Move it aside before the first start so the alert does not hide anything else.")
-        return 2
+        return 2 if inventory_ok else 1
 
+    if held:
+        parsed["master_on"] = False
     print(f"A settings file exists and the app WOULD load it: {path}")
     print(f"  All Lights: {'ON' if parsed['master_on'] else 'OFF (every chamber held dark)'}")
     print(f"  Scheduler: {'running' if parsed['scheduler_running'] else 'stopped'}")
@@ -129,7 +132,7 @@ def main(argv=None):
     for problem in parsed["problems"]:
         print(f"  skipped at start: {problem}")
 
-    print(f"\nWhat the app would send at start, at {now} (to each mapped chamber that is plugged in):")
+    print(f"\nExpected output commands after clock sync, at {now} (to each mapped chamber that is plugged in):")
     sent_any = False
     for number in sorted(mapping):
         cfg = parsed["chambers"].get(number)
@@ -147,7 +150,7 @@ def main(argv=None):
         print("  (nothing to any chamber)")
     print("\nIf this is a first install, these values are left over from an earlier run: move the file")
     print("aside (keep it) and run this again until it reports no settings file.")
-    return 2
+    return 2 if inventory_ok else 1
 
 
 if __name__ == "__main__":

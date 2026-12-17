@@ -24,7 +24,7 @@ Control commands, typed into the simulator (or written to the --control FIFO):
     stall N           board N's fan tach reads 0 rpm (stalled fan, or tach not wired)
     unstall N         board N's tach works again
     forget N          board N loses its saved values (a later reboot brings it back all off)
-    i2cfail N         board N's LED driver stops answering on I2C: SETALL replies ERR:[Errno 5] EIO
+    i2cfail N [K]     fail on channel K (1-6, default 1), leaving earlier channels updated
     i2cok N           board N's LED driver answers again
     noreply N         board N carries out its next command but its reply is lost
     drop N            board N's next command is lost on the way (not carried out, no reply)
@@ -89,7 +89,7 @@ class FakeBoard:
         self.saved_fan = 0
         self.muted = False
         self.tach_broken = False  # FAN_STATUS reports 0 pulses (stalled fan or tach not wired)
-        self.i2c_failed = False   # the LED driver does not answer: SETALL fails with ERR
+        self.fail_at_channel = None
         self.faults = []          # per incoming command: "noreply" (done, reply lost) or "drop" (lost)
         self.buffer = b""
         self.commands = []      # (time, command line, reply or None)
@@ -220,8 +220,11 @@ class Simulator:
                     b.saved_duties, b.saved_fan = [0] * NUM_CHANNELS, 0
                 return f"board {args[0]} lost its saved values; 'reboot {args[0]}' brings it back with all off"
             if cmd in ("i2cfail", "i2cok"):
+                channel = int(args[1]) if len(args) > 1 else 1
+                if not 1 <= channel <= NUM_CHANNELS:
+                    return "Channel must be 1-6"
                 with self.lock:
-                    self.board(args[0]).i2c_failed = cmd == "i2cfail"
+                    self.board(args[0]).fail_at_channel = channel - 1 if cmd == "i2cfail" else None
                 return f"board {args[0]} LED driver {'fails' if cmd == 'i2cfail' else 'answers again'}"
             if cmd in ("noreply", "drop"):
                 with self.lock:
@@ -232,7 +235,7 @@ class Simulator:
         except (IndexError, ValueError):
             pass
         return ("commands: status | unplug N | replug N | reboot N | mute N | unmute N | "
-                "stall N | unstall N | forget N | i2cfail N | i2cok N | noreply N | drop N | quit")
+                "stall N | unstall N | forget N | i2cfail N [K] | i2cok N | noreply N | drop N | quit")
 
     # --- internals ---
     def _plug(self, b):
@@ -343,7 +346,7 @@ class Simulator:
             if parts[0] == "SETALL" and len(parts) == 7:
                 values = [int(x) for x in parts[1:7]]
                 for i, v in enumerate(values):  # channels are written one by one; a bad value stops part-way
-                    if b.i2c_failed:
+                    if i == b.fail_at_channel:
                         raise OSError("[Errno 5] EIO")  # what MicroPython's I2C raises
                     if not 0 <= v <= MAX_DUTY:
                         raise ValueError("Out of range")

@@ -52,6 +52,7 @@ class Firmware:
         self.duties = [0] * 6
         self.fan = 0
         self.i2c_ok = True
+        self.fail_at_channel = None
         self.fan_ok = True        # False: FAN_SET answers ERR (not possible with main.py today; kept for the inverse case)
         self.tach_ok = True
         self.status_reply = None  # bytes to answer FAN_STATUS with instead of the real reading
@@ -61,7 +62,7 @@ class Firmware:
         try:
             if parts and parts[0] == "SETALL" and len(parts) == 7:
                 for i, value in enumerate(int(x) for x in parts[1:]):
-                    if not self.i2c_ok:
+                    if not self.i2c_ok or i == self.fail_at_channel:
                         raise OSError("[Errno 5] EIO")
                     self.duties[i] = value
                 return b"OK"
@@ -136,6 +137,7 @@ class Rig:
         def note(kind):
             return lambda title="", text="", **kwargs: rig.dialogs.append((kind, title, text))
 
+        self.enumerate_ports = gui.list_board_ports
         patches = [patch.object(gui.serial, "Serial", Serial),
                    patch.object(gui.time, "sleep", sleep),
                    patch.object(gui.time, "time", lambda: rig.time[0]),

@@ -716,7 +716,10 @@ class UnconfiguredChambers(unittest.TestCase):
 
     def test_en_on_a_chamber_not_set_is_an_edit_that_sends_nothing(self):
         self.app.channel_schedule_vars[1, "RED"].set(True)
-        self.app.update_channel_schedule(1, "RED")
+        from unittest.mock import patch
+        with patch.object(gui.messagebox, "showerror") as error:
+            self.app.update_channel_schedule(1, "RED")
+            error.assert_not_called()
         self.assertTrue(self.app.channel_schedule_vars[1, "RED"].get())  # kept as an edit for Apply
         self.assertEqual(self.sent(self.new_board), [])
         self.assertNotIn(8, self.app.chamber_settings)
@@ -830,7 +833,13 @@ class SettingsValidation(unittest.TestCase):
         self.assertEqual(set(loaded["chambers"]), {2})
 
     def test_repeated_app_wide_key_refuses_the_file(self):
-        self.assertIsNone(self.startup('{"format": 1, "master_on": false, "master_on": true}')[0])
+        # Include every required field so no other validation rule can mask the duplicate.
+        text = '{"format": 1, "master_on": false, "master_on": true, "scheduler_running": false}'
+        loaded, problem, _ = self.startup(text)
+        self.assertIsNone(loaded)
+        self.assertIn("more than once", problem)
+        with self.assertRaises(ValueError):
+            gui.parse_import_document(gui.read_settings_text(text), {1})
 
     def test_fan_on_at_zero_is_invalid(self):
         loaded, problem, _ = self.startup(self.doc(fan={"enabled": True, "speed": 0}))
