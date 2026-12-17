@@ -294,16 +294,18 @@ def scenario():
     set_entry(app.led_entries[index_of(2), "BLUE"], 100)
     set_clock("12:00")
 
-    # 5. Fans
+    # 5. Fans (mapped chambers only: an unmapped board's wiring and chamber are unknown)
+    unmapped_fan_commands = lambda: [c for _, c, _ in sim.board(UNMAPPED).commands if c.startswith("FAN")]
     app.fan_speed_var.set("40")
     app.apply_fan_settings()
-    ok = yield wait(lambda: all(b.fan == 40 for b in sim.boards), 10)
-    check("5a Apply Fans sets every fan to 40%", ok, sim.status())
+    ok = yield wait(lambda: all(sim_board(c).fan == 40 for c in MAPPED), 10)
+    check("5a Apply Fans sets every mapped chamber's fan to 40%, none to the unmapped board",
+          ok and unmapped_fan_commands() == [], sim.status())
     app.toggle_all_fans()
-    ok = yield wait(lambda: all(b.fan == 0 for b in sim.boards), 10)
+    ok = yield wait(lambda: all(sim_board(c).fan == 0 for c in MAPPED), 10)
     check("5b Turn Fans OFF sets every fan to 0%", ok, sim.status())
     app.toggle_all_fans()
-    ok = yield wait(lambda: all(b.fan == 40 for b in sim.boards), 10)
+    ok = yield wait(lambda: all(sim_board(c).fan == 40 for c in MAPPED) and unmapped_fan_commands() == [], 10)
     check("5c Turn Fans ON sets them back to 40%", ok, sim.status())
 
     # 6. Export, then Import

@@ -366,6 +366,106 @@ class DesiredState(unittest.TestCase):
         self.assertFalse(self.board.needs_sync())
 
 
+class FakeVar:
+    """Stands in for a tk.StringVar in tests that need no window."""
+    def __init__(self, value=""): self.value = value
+    def get(self): return self.value
+    def set(self, value): self.value = value
+
+
+class FanState(unittest.TestCase):
+    """One fan setting for all mapped chambers. ON never means 0%; nothing is invented."""
+    def setUp(self):
+        from unittest.mock import Mock
+        gui.setup_logging(log_file=os.devnull)
+        gui.log.removeHandler(gui._log_handlers[0])
+        self.board = OfflineBoard()                  # chamber 7, mapped
+        self.unmapped = OfflineBoard(); self.unmapped.chamber_number = 1000
+        app = gui.LEDControlGUI.__new__(gui.LEDControlGUI)
+        app.boards = [self.board, self.unmapped]
+        app.fan_speed_var, app.fan_button_var, app.fan_state_var = FakeVar(), FakeVar(), FakeVar()
+        app.cached_colors = gui.UI_COLORS
+        app.save_settings = Mock(); app.set_status = Mock()
+        app.set_fan_state(None, None)
+        self.app = app
+
+    def fan_commands(self, board=None):
+        board = board or self.board
+        board.drain()
+        return [c for c in board.sent if c.startswith("FAN")]
+
+    def apply(self, text):
+        self.app.fan_speed_var.set(text); self.app.apply_fan_settings(); self.drain()
+
+    def toggle(self):
+        self.app.toggle_all_fans(); self.drain()
+
+    def drain(self):  # one action at a time: queued requests would collapse into the newest value
+        self.board.drain(); self.unmapped.drain()
+
+    def test_zero_then_on_restores_the_remembered_speed(self):
+        self.apply("60"); self.apply("0")
+        self.assertEqual(self.app.fan_on_speed, 60)
+        self.assertEqual(self.app.fan_speed_var.get(), "60")
+        self.toggle()
+        self.assertEqual(self.fan_commands(), ["FAN_SET 60", "FAN_SET 0", "FAN_SET 60"])
+        self.assertEqual(self.app.fan_document(), {"enabled": True, "speed": 60})
+        self.assertEqual(self.app.fan_button_var.get(), "Turn Fans OFF")
+
+    def test_on_without_an_applied_speed_sends_nothing(self):
+        from unittest.mock import patch
+        self.app.fan_speed_var.set("80")  # typed, never applied
+        with patch.object(gui.messagebox, "showwarning") as warn:
+            self.app.toggle_all_fans()
+        warn.assert_called_once()
+        self.assertEqual(self.fan_commands(), [])
+        self.assertIsNone(self.app.fan_mode)
+        self.assertIsNone(self.app.fan_document())
+
+    def test_on_ignores_an_unapplied_speed_edit(self):
+        self.apply("60"); self.toggle()                   # off
+        self.app.fan_speed_var.set("80")
+        self.toggle()                                     # on
+        self.assertEqual(self.fan_commands(), ["FAN_SET 60", "FAN_SET 0", "FAN_SET 60"])
+        self.assertIn("80", self.app.set_status.call_args[0][0])
+
+    def test_low_speed_asks_first(self):
+        from unittest.mock import patch
+        for answer, expected in ((True, ["FAN_SET 30"]), (False, ["FAN_SET 20"]), (None, [])):
+            self.board.sent.clear()
+            with patch.object(gui.messagebox, "askyesnocancel", return_value=answer):
+                self.apply("20")
+            self.assertEqual(self.fan_commands(), expected, answer)
+
+    def test_invalid_box_sends_nothing(self):
+        from unittest.mock import patch
+        for text in ("", "abc", "101", "-5"):
+            with patch.object(gui.messagebox, "showerror"):
+                self.apply(text)
+        self.assertEqual(self.fan_commands(), [])
+
+    def test_unmapped_boards_get_no_fan_commands(self):
+        self.apply("50"); self.toggle(); self.app.restore_fan_outputs(); self.drain()
+        self.assertEqual(self.fan_commands(self.unmapped), [])
+        self.assertEqual(self.fan_commands(), ["FAN_SET 50", "FAN_SET 0", "FAN_SET 0"])
+
+    def test_fan_not_set_sends_nothing_on_restore(self):
+        self.app.restore_fan_outputs()
+        self.assertEqual(self.fan_commands(), [])
+
+    def test_saved_fan_documents(self):
+        app = self.app
+        app.adopt_fan_document({"enabled": False, "speed": 0})
+        self.assertEqual((app.fan_mode, app.fan_on_speed), ("off", None))
+        self.assertEqual(app.fan_document(), {"enabled": False, "speed": 0})
+        app.adopt_fan_document({"enabled": True, "speed": 45})
+        self.assertEqual((app.fan_mode, app.fan_on_speed), ("on", 45))
+        app.adopt_fan_document({"enabled": False, "speed": 0})   # off: keeps 45 for Turn Fans ON
+        self.assertEqual(app.fan_document(), {"enabled": False, "speed": 45})
+        with self.assertRaises(ValueError):
+            app.set_fan_state("on", 0)
+
+
 class SchedulerRestart(unittest.TestCase):
     def test_restart_recalculates_even_when_window_matches_pre_stop_cache(self):
         from datetime import datetime

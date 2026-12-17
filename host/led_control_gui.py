@@ -55,6 +55,8 @@ TIMINGS = {
     'queue_check_interval': 100,  # ms between checking the GUI queue
     'reconcile': 30000,           # ms between resends to boards that have not confirmed their values
 }
+# Delta EFC0812DB-F00: only guaranteed to start from a stop at 30% duty or more (docs/HARDWARE.md).
+FAN_START_MIN = 30
 CMD_MESSAGES = {
     'scan_start': "Scanning for boards...", 'scan_complete': "Board scan complete",
     'apply_start': "Applying settings...", 'apply_complete': "Settings applied",
@@ -805,13 +807,6 @@ class BoardConnection:
                        (getattr(self, f"_force_{k}") or getattr(self, f"desired_{k}") != getattr(self, f"confirmed_{k}"))
                        for k in ("leds", "fan"))
 
-    def turn_fan_on_command(self, board_idx):
-        with self.state_lock: speed_to_set = self.fan_speed if self.fan_speed > 0 else 50
-        self.set_fan_speed_command(speed_to_set, board_idx)
-
-    def turn_fan_off_command(self, board_idx):
-        self.set_fan_speed_command(0, board_idx)
-
     def cleanup(self):
         """Clean up resources: stop processor, close port."""
         # print(f"[{self.port}] Initiating cleanup...") # Less verbose
@@ -850,10 +845,16 @@ class LEDControlGUI:
         self.chamber_to_board_idx = {}
         self.serial_to_board_idx = {}
         self.master_on = True
-        self.fans_on = False
-        self.fan_speed_var = tk.StringVar(value="50")
-        self.fan_button_var = tk.StringVar(value="Turn Fans ON") # **FIXED: Initialize fan_button_var**
-        self.fan_applied_speed = None  # last fan speed sent with fans on; None until fans are set
+        # Fan state (one setting for all mapped chambers):
+        #   fan_mode     None = this app has not set the fans, so it sends no fan commands
+        #                (each board keeps its own saved speed); "on" or "off".
+        #   fan_on_speed the speed used when fans are on: None or 1-100, never 0.
+        # The speed box only edits; Apply Fans is the only action that reads it.
+        self.fan_mode = None
+        self.fan_on_speed = None
+        self.fan_speed_var = tk.StringVar(value="")
+        self.fan_button_var = tk.StringVar(value="Turn Fans ON")
+        self.fan_state_var = tk.StringVar(value="")
         self.resume_scheduler = False  # start the scheduler after the first scan (it was running when saved)
         self.chamber_settings = {}  # chamber number -> applied settings (see Chamber Settings Model)
         self.channel_time_entries = {}
@@ -1050,10 +1051,13 @@ class LEDControlGUI:
         # **FIXED: Use self.fan_button_var which is now initialized in __init__**
         ttk.Button(fan_frame, textvariable=self.fan_button_var, command=self.toggle_all_fans, width=self.widget_sizes['button_width']).grid(column=0, row=0, padx=10, pady=2)
         ttk.Label(fan_frame, text="Fan Speed:").grid(column=1, row=0, padx=(20, 5), pady=2)
-        fan_speed_entry = ttk.Entry(fan_frame, width=self.widget_sizes['entry_width'], textvariable=self.fan_speed_var, validate='key', validatecommand=self.validation_commands['percentage'])
-        fan_speed_entry.grid(column=2, row=0, padx=5, pady=2)
+        self.fan_speed_entry = ttk.Entry(fan_frame, width=self.widget_sizes['entry_width'], textvariable=self.fan_speed_var, validate='key', validatecommand=self.validation_commands['percentage'])
+        self.fan_speed_entry.grid(column=2, row=0, padx=5, pady=2)
+        self.fan_speed_var.trace_add("write", lambda *_: self.refresh_fan_entry_colour())
         ttk.Label(fan_frame, text="%").grid(column=3, row=0, padx=(0, 5), pady=2)
         ttk.Button(fan_frame, text="Apply Fans", command=self.apply_fan_settings, width=12).grid(column=4, row=0, padx=10, pady=2) # Shorter text
+        ttk.Label(fan_frame, textvariable=self.fan_state_var).grid(column=5, row=0, padx=10, pady=2, sticky=tk.W)
+        self.set_fan_state(None, None)
 
         # --- Bottom Frame (Import/Export) ---
         bottom_frame = ttk.Frame(main_frame)
@@ -1562,36 +1566,109 @@ class LEDControlGUI:
                     widget.config(foreground=error if not TIME_PATTERN.match(text) else (pending if changed else normal))
         except tk.TclError: pass  # widget destroyed
 
+    # --- Fans ---
+    @property
+    def fans_on(self):
+        return self.fan_mode == "on"
+
+    def fan_targets(self):
+        """Fan commands go to mapped chambers only: an unmapped board's chamber and wiring are unknown."""
+        return [(i, b) for i, b in enumerate(self.boards)
+                if b.chamber_number is not None and b.chamber_number < TEMP_CHAMBER_START]
+
+    def set_fan_state(self, mode, on_speed):
+        """Change the fan setting and what the fan controls show. Sends nothing."""
+        if mode not in (None, "on", "off") or (on_speed is not None and not 1 <= on_speed <= 100) \
+                or (mode == "on" and on_speed is None):
+            raise ValueError(f"invalid fan state {mode!r} {on_speed!r}")
+        self.fan_mode, self.fan_on_speed = mode, on_speed
+        self.fan_button_var.set("Turn Fans OFF" if mode == "on" else "Turn Fans ON")
+        self.fan_speed_var.set("" if on_speed is None else str(on_speed))
+        if mode is None:
+            text = "Fans: not set by this app (each board keeps its own speed)"
+        elif mode == "on":
+            text = f"Fans: ON at {on_speed}%"
+        else:
+            text = "Fans: OFF" + (f" ({on_speed}% when turned on)" if on_speed else "")
+        if on_speed is not None and on_speed < FAN_START_MIN:
+            text += f". Below {FAN_START_MIN}% a stopped fan may not start"
+        self.fan_state_var.set(text)
+        self.refresh_fan_entry_colour()
+
+    def refresh_fan_entry_colour(self):
+        """Pending colour while the speed box differs from the applied speed."""
+        entry = getattr(self, "fan_speed_entry", None)
+        if entry is None: return
+        applied = "" if self.fan_on_speed is None else str(self.fan_on_speed)
+        changed = self.fan_speed_var.get().strip() != applied
+        try: entry.config(foreground=self.cached_colors['pending' if changed else 'normal'])
+        except tk.TclError: pass
+
+    def fan_document(self):
+        """The fan setting as saved and exported, or None while the app has not set the fans."""
+        if self.fan_mode is None: return None
+        return {"enabled": self.fan_mode == "on", "speed": self.fan_on_speed or 0}
+
+    def adopt_fan_document(self, fan):
+        """Take over a validated fan setting from saved settings or an import. "Off at 0%"
+        keeps the speed already remembered for Turn Fans ON."""
+        if fan is None: return
+        if fan["enabled"]: self.set_fan_state("on", fan["speed"])
+        else: self.set_fan_state("off", fan["speed"] or self.fan_on_speed)
+
+    def restore_fan_outputs(self):
+        """Send every mapped chamber the fan setting. Nothing while the app has not set the fans."""
+        if self.fan_mode is None: return
+        speed = self.fan_on_speed if self.fan_mode == "on" else 0
+        for i, board in self.fan_targets():
+            board.set_fan_speed_command(speed, i)
+
     def toggle_all_fans(self):
-        """Toggle all fans on or off."""
+        """Turn Fans ON uses the applied speed (never the unapplied speed box); OFF keeps it."""
         if not self.boards: messagebox.showwarning("No Boards", "No boards available."); return
-        target_on = not self.fans_on; speed = 0
-        if target_on:
-            try:
-                speed = int(self.fan_speed_var.get())
-                if not (0 <= speed <= 100): speed = 50; self.fan_speed_var.set("50")
-            except ValueError: speed = 50; self.fan_speed_var.set("50")
-        self.fans_on = target_on; self.fan_button_var.set("Turn Fans OFF" if target_on else "Turn Fans ON")
-        msg = f"Turning fans {'ON' if target_on else 'OFF'}"
-        if target_on: msg += f" at {speed}%..."
-        self.set_status(msg)
-        speed_cmd = speed if target_on else 0
-        if target_on: self.fan_applied_speed = speed
-        elif self.fan_applied_speed is None: self.fan_applied_speed = 50
-        for i, board in enumerate(self.boards): board.set_fan_speed_command(speed_cmd, i)
+        if self.fan_mode == "on":
+            self.set_fan_state("off", self.fan_on_speed)
+            self.set_status("Turning fans OFF...")
+        else:
+            if self.fan_on_speed is None:
+                messagebox.showwarning("No fan speed", "No fan speed has been applied yet.\n\n"
+                                       "Enter a speed and press Apply Fans.")
+                return
+            typed = self.fan_speed_var.get().strip()
+            self.set_fan_state("on", self.fan_on_speed)
+            msg = f"Turning fans ON at {self.fan_on_speed}%..."
+            if typed and typed != str(self.fan_on_speed):
+                msg += f" The unapplied {typed}% was not used; press Apply Fans to use it."
+            self.set_status(msg)
+        log.info(f"Fans {'ON at ' + str(self.fan_on_speed) + '%' if self.fans_on else 'OFF'} (button)")
+        self.restore_fan_outputs()
         self.save_settings()
 
     def apply_fan_settings(self):
-        """Apply the fan speed from the UI to all boards."""
+        """Apply Fans: the speed box becomes the fan setting. 0 turns the fans off and keeps
+        the remembered speed. Below FAN_START_MIN asks first."""
         if not self.boards: messagebox.showwarning("No Boards", "No boards available."); return
         try:
-            speed = int(self.fan_speed_var.get())
-            if not (0 <= speed <= 100): messagebox.showerror("Invalid Speed", "Speed must be 0-100."); return
-        except ValueError: messagebox.showerror("Invalid Speed", "Speed must be a number."); return
-        self.fans_on = (speed > 0); self.fan_button_var.set("Turn Fans OFF" if self.fans_on else "Turn Fans ON")
-        self.set_status(f"Setting all fans to {speed}%...")
-        self.fan_applied_speed = speed if speed > 0 else (self.fan_applied_speed or 50)
-        for i, board in enumerate(self.boards): board.set_fan_speed_command(speed, i)
+            speed = int(self.fan_speed_var.get().strip())
+            if not (0 <= speed <= 100): raise ValueError
+        except ValueError:
+            messagebox.showerror("Invalid Speed", "Enter a fan speed from 0 to 100 (0 turns the fans off)."); return
+        if speed == 0:
+            self.set_fan_state("off", self.fan_on_speed)
+            self.set_status("Setting all fans OFF...")
+        else:
+            if speed < FAN_START_MIN:
+                answer = messagebox.askyesnocancel(
+                    "Low fan speed",
+                    f"Below {FAN_START_MIN}% a stopped fan may not start (Delta datasheet), and would then "
+                    f"give no airflow.\n\nYes: use {FAN_START_MIN}%\nNo: keep {speed}%\nCancel: change nothing")
+                if answer is None: self.set_status("Fan change cancelled."); return
+                if answer: speed = FAN_START_MIN
+                else: log.warning(f"Fan speed {speed}% applied below the {FAN_START_MIN}% start threshold")
+            self.set_fan_state("on", speed)
+            self.set_status(f"Setting all fans to {speed}%...")
+        log.info(f"Fans {'ON at ' + str(speed) + '%' if speed else 'OFF'} (Apply Fans)")
+        self.restore_fan_outputs()
         self.save_settings()
 
     def export_settings(self):
@@ -1655,7 +1732,12 @@ class LEDControlGUI:
         if running is not None:
             summary.append("Scheduler: " + ("running" if running else "stopped"))
         if fan is not None:
-            summary.append("All mapped fans: " + (f"{fan['speed']}%" if fan["enabled"] else "OFF"))
+            if fan["enabled"]:
+                line = f"All mapped fans: ON at {fan['speed']}%"
+                if fan["speed"] < FAN_START_MIN: line += f" (below {FAN_START_MIN}%: a stopped fan may not start)"
+            else:
+                line = "All mapped fans: OFF" + (f" ({fan['speed']}% kept for Turn Fans ON)" if fan["speed"] else "")
+            summary.append(line)
         summary.append("Send to boards now?")
         if not messagebox.askyesno("Send Imported Settings", "\n".join(summary)):
             self.set_status("Import cancelled.")
@@ -1685,10 +1767,7 @@ class LEDControlGUI:
         else:
             self.apply_settings_to_multiple_boards([self.chamber_to_board_idx[n] for n in chambers])
         if fan is not None:
-            self.fans_on = fan["enabled"]
-            self.fan_applied_speed = fan["speed"]
-            self.fan_speed_var.set(str(self.fan_applied_speed))
-            self.fan_button_var.set("Turn Fans OFF" if self.fans_on else "Turn Fans ON")
+            self.adopt_fan_document(fan)
             self.restore_fan_outputs()
         self.set_status(f"Imported {os.path.basename(file_path)}.")
         if running is not None and running != self.scheduler_running:
@@ -1783,11 +1862,7 @@ class LEDControlGUI:
         self.chamber_settings.update(loaded["chambers"])
         self.master_on = loaded["master_on"]
         self.master_button_var.set("All Lights OFF" if self.master_on else "All Lights ON")
-        if loaded["fan"]:
-            self.fans_on = loaded["fan"]["enabled"]
-            self.fan_applied_speed = loaded["fan"]["speed"]
-            self.fan_speed_var.set(str(self.fan_applied_speed))
-            self.fan_button_var.set("Turn Fans OFF" if self.fans_on else "Turn Fans ON")
+        self.adopt_fan_document(loaded["fan"])
         self.resume_scheduler = loaded["scheduler_running"]
         log.info(f"Loaded saved settings: chambers {sorted(loaded['chambers'])}, lights "
                  f"{'on' if self.master_on else 'OFF'}, fans {loaded['fan']}, scheduler "
@@ -1796,10 +1871,8 @@ class LEDControlGUI:
 
     def settings_snapshot(self):
         """Use the same applied values for manual export and automatic restart."""
-        fan = None
-        if self.fan_applied_speed is not None:
-            fan = {"enabled": self.fans_on, "speed": self.fan_applied_speed}
-        return build_settings_document(self.chamber_settings, self.master_on, self.scheduler_running, fan)
+        return build_settings_document(self.chamber_settings, self.master_on, self.scheduler_running,
+                                       self.fan_document())
 
     def save_settings(self):
         """Write the applied settings after every applied change."""
@@ -1817,13 +1890,6 @@ class LEDControlGUI:
         chamber; unmapped boards (temporary IDs) get no fan command."""
         self.restore_light_outputs()
         self.restore_fan_outputs()
-
-    def restore_fan_outputs(self):
-        if self.fan_applied_speed is not None:
-            speed = self.fan_applied_speed if self.fans_on else 0
-            for i, board in enumerate(self.boards):
-                if board.chamber_number is not None and board.chamber_number < TEMP_CHAMBER_START:
-                    board.set_fan_speed_command(speed, i)
 
     def reconcile_boards(self):
         """Every TIMINGS['reconcile'] ms: resend to any board that has not confirmed
