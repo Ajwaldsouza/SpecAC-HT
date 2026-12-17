@@ -102,15 +102,28 @@ At boot, `deploy/start_specac.sh` waits up to 2 minutes for the clock to be sync
 1. Start the LED Control GUI application
 2. The app scans at startup. Click "Scan" to repeat discovery
 3. The interface shows each mapped chamber, including a disconnected panel for any missing board. Every 30 seconds the app checks for returning boards by serial number. A board that missed startup receives its latest applied settings, including any All Lights OFF override, without a manual scan.
+4. A chamber the app has no values for shows blank boxes and "(not set)" in its title: its board keeps running what it saved itself, and the app sends it nothing (except while All Lights OFF holds every chamber dark).
 
 ### Controlling LEDs
 
-1. For each chamber, adjust the intensity (0-100%) for each LED channel
+1. For each chamber, adjust the intensity (0-100%) for each LED channel. A blank box is not 0: to switch a channel off, type 0. A chamber that is not set needs all six values before it can be applied
 2. Click "Apply" to send the settings to that chamber
-3. Use "Apply All" to update all chambers at once
+3. Use "Apply All" to update all chambers at once. Chambers that are not set and still blank are left alone, and the status bar names them
 4. Click "All Lights OFF" to hold every LED channel at zero, including during scheduled changes, rescans and restarts. Click "All Lights ON" to restore the applied settings and schedule windows
 5. A value you have typed but not applied shows in blue. Nothing typed is sent until you click "Apply" or "Apply All"; the scheduler and "All Lights ON" always use the applied values
-6. Each chamber panel shows its last result: "OK 14:03", or "No response since 14:05, retrying" while the app keeps resending every 30 seconds
+6. Each chamber panel shows how its board is doing:
+
+   | Panel text | Meaning |
+   |---|---|
+   | `OK 14:03 · fan 49% 1890 rpm` (green) | Values confirmed on the current connection, and the board answered within the last minute. The fan figures are what the board reports (the firmware reads 50% back as 49%) |
+   | `Sending...` | Values on their way |
+   | `No response since 14:05, retrying` (red) | The board does not answer; the app resends every 30 seconds |
+   | `Disconnected, checking every 30 s` (red) | The board is on no USB port |
+   | `Fan reads 0 rpm at 49%: check fan or tach` (orange) | The fan is driven but its tachometer reports nothing: stalled, or the tach wire is not connected. Also raises an alert |
+   | `Not set: board keeps its own values` | The app has no values for this chamber |
+
+7. Every 30 seconds each board that is up to date gets a read-only check (`FAN_STATUS`, nothing written to flash). If its fan reading differs from what it confirmed, or it reappears under a new port name, it has reset or been replugged, so its values are sent again. If a reading stays off after one resend, the app raises an alert instead of resending again
+8. Problems that need a person (unreadable saved settings, a stalled fan) show as a red line at the top of the window until clicked, and are logged as `ALERT:`
 
 ### Scheduling
 
@@ -120,17 +133,22 @@ At boot, `deploy/start_specac.sh` waits up to 2 minutes for the clock to be sync
 
 ### Fan Control
 
-1. Adjust the fan speed percentage in the "Fan Controls" section
-2. Click "Apply Fans" to update all chambers
-3. Use "Turn Fans ON/OFF" to toggle all fans
+One fan setting covers every mapped chamber. Boards without a mapping entry get no fan commands. Until a fan speed is applied, the app sends no fan commands and each board keeps its own saved speed. The line next to the buttons shows the current setting.
+
+1. Type a speed (0-100%) and click "Apply Fans". This is the only button that reads the speed box; a typed but unapplied speed shows in blue
+2. 0 turns the fans off and keeps the last speed for "Turn Fans ON"
+3. Below 30% a stopped Delta fan may not start (datasheet), so the app asks whether to use 30% or keep the lower value. Values below 30% from saved settings or imports are kept and shown with a warning, never changed silently
+4. "Turn Fans OFF" sends 0 and keeps the speed; "Turn Fans ON" uses the applied speed (never an unapplied edit, and never an invented default)
 
 ### Saving/Loading Settings
 
 1. Settings are saved automatically every time you apply something; there is nothing to do before closing or rescanning
 2. Use "Export" to save the applied settings for mapped chambers and the current global controls. Temporary IDs and pending edits are excluded.
 3. Use "Import" to select an export or `settings.json`. Review the listed chambers and global controls. "Yes" applies and saves them. "No" leaves the editor and the running settings unchanged.
-4. An import replaces only the listed chambers' LED settings. Master lights and scheduler changes affect the whole installation. A fan setting applies to every mapped fan, including when an older export stores it inside a chamber. An omitted global control keeps its current value.
-5. Each imported chamber must contain intensities and schedules for all six channels. The app rejects the entire import if it finds invalid data, an unmapped chamber or conflicting fan settings.
+4. An import replaces only the listed chambers' LED settings. Master lights and scheduler changes affect the whole installation. A fan setting applies to every mapped fan. An omitted global control keeps its current value.
+5. Each imported chamber must contain intensities and schedules for all six channels. The app rejects the entire import if it finds invalid data, a repeated key, an unmapped chamber, conflicting fan settings or a file from a newer version.
+6. **Exports from the previous version** (no `"format"` line) are handled differently, because they record what was on screen (including unapplied edits, and zeros if the old app had been restarted), and their fan entries only record the last fan command of that session. Such a file only fills the chamber panels, in blue, for you to check: nothing is applied, saved or sent until you press "Apply" or "Apply All", and All Lights, the scheduler and the fans are not changed. Fan entries, temporary IDs (1000+) and chambers not in the mapping are skipped and listed. `python3 tools/legacy_report.py <export>` prints the same information without opening any port (see `docs/DEPLOY_AND_TEST.md`).
+7. A copy of every accepted import is kept in `imports/`.
 
 ## **Where files are kept**
 
@@ -139,11 +157,12 @@ Everything the app writes is in `~/Documents/SpecAC-HT/`:
 | File | What it is |
 |---|---|
 | `settings.json` | Applied settings, saved on every change and loaded at startup. Same layout as an export. |
-| `settings.json.bad` | A copy of a settings file that could not be read. The app then starts without sending anything. |
+| `settings.json.bad` | A copy of a settings file that could not be read. The app then starts without sending anything and shows an alert. A file with one bad chamber loads the others; that chamber stays not set. |
+| `imports/` | A time-stamped copy of every accepted import. |
 | `logs/specac.log` | The app's log: every command sent, its result and timing, errors and retries. Rotates at 5 MB, keeping 5 old files. |
 | `logs/startup.log` | Boot messages from `deploy/start_specac.sh`: clock synchronisation, and any error before the app's own log starts. |
 
-On the very first start there is no `settings.json`: the screen shows zeros while the chambers keep running what they saved themselves. Import your last export (answer "Yes"), or enter values and click "Apply All". Unmapped boards (temporary IDs 1000+) are not saved, because their numbers can change between scans.
+On the very first start there is no `settings.json`: every panel shows "(not set)" with blank boxes while the chambers keep running what they saved themselves. Import your last export, or enter values and click "Apply". Unmapped boards (temporary IDs 1000+) are not saved, because their numbers can change between scans. The upgrade from the previous version is described step by step in `docs/DEPLOY_AND_TEST.md`.
 
 ## **Clock, Time Zone and Daylight Saving**
 
@@ -168,9 +187,11 @@ specac-ht/
 │   └── install_autostart.sh   # Installs the autostart entry and checks the setup
 ├── tools/
 │   ├── fake_board.py          # Board simulator (pseudo serial ports)
-│   └── regression.py          # End-to-end checks of the app against the simulator
+│   ├── regression.py          # End-to-end checks of the app against the simulator
+│   └── legacy_report.py       # Read-only report on an export from the previous version
 ├── docs/
-│   └── HARDWARE.md            # Hardware reference and fixed signal settings
+│   ├── HARDWARE.md            # Hardware reference and fixed signal settings
+│   └── DEPLOY_AND_TEST.md     # Upgrade procedure and tests on the real hardware
 └── README.md
 ```
 
@@ -180,7 +201,7 @@ No hardware is needed. From the repository root:
 
 ```sh
 python3 -m unittest discover host/tests
-python3 tools/regression.py
+python3 tools/regression.py            # add --long for checks at the real 30 s interval
 ```
 
 The regression script runs the real app against simulated boards (macOS or Linux) and prints one line per check. It briefly opens the app's window a few times.
@@ -216,12 +237,14 @@ The system supports independent scheduling for each LED channel:
 
 - **No Boards Detected**: Ensure the XIAO RP2040 boards are connected via USB and have the correct firmware
 - **Permission denied on /dev/ttyACM...**: Your user is not in the `dialout` group (see Host Software Setup, step 3)
-- **"No response since ..., retrying"**: The chamber's board is unplugged or not answering. Nothing is lost: the app resends every 30 seconds and the panel shows "OK" once the board confirms. A board that is replugged is found again by its serial number, even under a new port name. Details are in `logs/specac.log`
+- **"No response since ..., retrying"** or **"Disconnected, checking every 30 s"**: The chamber's board is not answering or is on no USB port. Nothing is lost: the app retries every 30 seconds and the panel shows "OK" once the board confirms. A board that is replugged is found again by its serial number, even under a new port name, and gets its values again. Details are in `logs/specac.log`
+- **"Fan reads 0 rpm"**: the fan is driven but its tachometer reports 0. Check the fan, and whether its tach wire is connected. A fan below 30% may not start from a stop
+- **"Turn Fans ON" says no fan speed has been applied**: type a speed and click "Apply Fans" once
 - **Settings did not come back after a restart**: Look for `settings.json.bad` and the status bar or log message about it
 - **App did not start at boot**: Check `logs/startup.log`, desktop auto-login, and that `~/.config/autostart/specac-ht.desktop` exists
 - **Communication Errors**: Check USB connections and verify the microcontroller is running properly
 - **LED Not Responding**: Verify the wiring between the PCA9685 and LED channels
-- **Fan Not Responding**: Check PWM and tachometer connections
+- **Fan Not Responding**: Check PWM and tachometer connections. The panel shows the fan duty and rpm the board reports
 - **Invalid Time Format**: Ensure times are entered in HHMM format (e.g., 0800, 1730)
 - **Settings Not Applying**: Use the "Apply" button for individual chambers or "Apply All" for all chambers
 
