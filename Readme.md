@@ -147,7 +147,7 @@ One fan setting covers every mapped chamber. Boards without a mapping entry get 
 
 ### Saving/Loading Settings
 
-1. Normal changes must save successfully before they reach the boards. If saving fails, correct the problem and apply again. All Lights OFF remains available. A separate marker protects against an older configuration restoring light if the JSON write fails. If storage accepts neither write, a restart may restore the previous treatment. Follow Part K in the deployment guide.
+1. Normal changes must save successfully before they reach the boards. If saving fails, correct the problem and apply again. All Lights OFF remains available. A separate marker protects against an older configuration restoring light if the JSON write fails. If storage accepts neither write, a restart may restore the previous treatment. Follow H5 and H6 in the deployment guide.
 2. Use "Export" to save the applied settings for mapped chambers and the current global controls. Temporary IDs and pending edits are excluded.
 3. Use "Import" to select an export or `settings.json`. Review the listed chambers and global controls. "Yes" applies and saves them. "No" leaves the editor and the running settings unchanged.
 4. An import replaces only the listed chambers' LED settings. Master lights and scheduler changes affect the whole installation. A fan setting applies to every mapped fan. An omitted global control keeps its current value.

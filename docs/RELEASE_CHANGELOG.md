@@ -1,6 +1,6 @@
 # SpecAC-HT host release v3.0-rc1: engineering change record
 
-**Status: release candidate.** The host software has been verified in software only, against simulated boards. **Hardware commissioning is still outstanding**, so this release is neither hardware-validated nor production-approved. Follow `docs/DEPLOY_AND_TEST.md`, then take the go/no-go decisions in its Part I.
+**Status: release candidate.** The host software has been verified in software only, against simulated boards. **Hardware commissioning is still outstanding**, so this release is neither hardware-validated nor production-approved. Follow `docs/DEPLOY_AND_TEST.md`, then take the go/no-go decisions in its Part G.
 
 | Item | Value |
 |---|---|
@@ -151,7 +151,7 @@ Severity uses the review scale:
   - `test_unverified_scheduler_does_not_advance_window_cache`;
   - GUI regression 16a and 16b, which exercise the production startup path with an isolated time source.
 - **Remaining limitation:** an unattended cold boot without network holds the scheduled chambers at their flash-restored outputs until someone verifies the clock.
-- **Hardware verification:** cold boot with and without network; NTP after reboot (guide H7 and the clock tests in Part F).
+- **Hardware verification:** cold boot with and without network; NTP after reboot (guide F14 and F15).
 
 #### R-P2-1. All Lights OFF and unmapped boards
 
@@ -171,7 +171,7 @@ Severity uses the review scale:
   - `test_off_only_unmapped`;
   - `test_unmapped_read_only_even_during_master_off`.
 - **Remaining limitation:** an unmapped or conflicting board keeps whatever light it has. Darkness must be checked physically.
-- **Hardware verification:** OFF on all 16 chambers with a meter (guide F-7).
+- **Hardware verification:** OFF on all 16 chambers with a meter (guide F4 and F5).
 
 #### R-P2-2. Clock steps while the scheduler was stopped, and redundant writes
 
@@ -187,7 +187,7 @@ Severity uses the review scale:
   - `test_running_jump_once_and_no_flash_rewrites_during_hold`;
   - `test_off_overrides_clock_gate_and_stays_held_on_sync`;
   - `test_pending_clock_defers_timed_board_only_and_restores_while_stopped`.
-- **Hardware verification:** H5 (no `CMD` lines while nothing changes) and the soak count of `CMD` lines.
+- **Hardware verification:** guide F13 and F14 (clock steps with the scheduler running and stopped) and the soak count of `CMD` lines (G2).
 
 #### R-P2-3. The integrated tests never exercised the Linux clock gate
 
@@ -373,7 +373,7 @@ All of the following were executed with simulated boards only, an isolated `HOME
 | Shell syntax | `sh -n deploy/*.sh` | OK |
 | Firmware and mapping | `git diff v2.0 -- microcontroller/` | Only the removal of `.DS_Store` |
 
-Hardware commissioning (guide Parts F–J) is **not yet done**.
+Hardware commissioning and the soak (guide Parts F and G) are **not yet done**.
 
 ---
 
