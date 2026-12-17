@@ -411,7 +411,9 @@ class OfflineBoard(gui.BoardConnection):
     def _start_command_processor(self):
         pass  # the test runs the queue itself
 
-    def _send_receive_command(self, command_str, parse=None):
+    def _send_receive_command(self, command_str, parse=None, still_wanted=None):
+        if still_wanted is not None and not still_wanted():
+            return None, "superseded by a newer request before it was sent"
         self.sent.append(command_str)
         if self.during_send:
             callback, self.during_send = self.during_send, None

@@ -587,6 +587,10 @@ class BoardConnection:
         self.state_lock = threading.Lock()
         self.desired_leds = None; self.confirmed_leds = None; self._force_leds = False
         self.desired_fan = None; self.confirmed_fan = None; self._force_fan = False
+        # Every new request for an output gets a new generation. A command is written only
+        # while its generation is still the newest, so a retry never resends a value that
+        # a newer request (e.g. All Lights OFF) has replaced.
+        self._gen_leds = 0; self._gen_fan = 0
         self._sync_queued = False   # a SYNC item is waiting in the queue
         self._sync_running = False  # a SYNC is being sent now
         self._reopen = False        # the inventory saw the board on a new port: reopen before the next command
@@ -692,9 +696,11 @@ class BoardConnection:
             except ValueError: pass
         raise IOError(f"Unexpected response: {line!r}")
 
-    def _send_receive_command(self, command_str, parse=None):
+    def _send_receive_command(self, command_str, parse=None, still_wanted=None):
         """Send one command and read one reply line, with retries and reconnects.
-        Returns (True, parsed reply) or (False, error text)."""
+        Returns (True, parsed reply), (False, error text), or (None, text) when
+        still_wanted() says a newer request replaced this one before a (re)send:
+        that command is then not written again."""
         parse = parse or self._expect_ok
         with self.lock:
             with self.state_lock:
@@ -711,6 +717,8 @@ class BoardConnection:
                 if not self.is_connected: # Check connection at start of each retry loop
                     if not self._connect():
                          return False, f"Reconnect failed: {self.last_error}"
+                if still_wanted is not None and not still_wanted():
+                    return None, "superseded by a newer request before it was sent" + (" again" if retries else "")
 
                 try:
                     # Clear input buffer before sending
@@ -746,8 +754,9 @@ class BoardConnection:
             return False, f"Send/Receive failed after {self.MAX_RETRIES} retries"
 
 
-    def _execute_command(self, command_type, args, board_idx):
-        """Executes the command and handles communication."""
+    def _execute_command(self, command_type, args, board_idx, still_wanted=None):
+        """Send one command. Returns True (OK), False (failed) or None (a newer request
+        replaced it before it was written, or before a retry: not sent again)."""
         success = False
         message = "Command execution failed"
         command_str = f"{command_type} {args}"
@@ -755,10 +764,10 @@ class BoardConnection:
         try:
             if command_type == self.CMD_SETALL:
                 command_str = f"{self.CMD_SETALL} {' '.join(map(str, args))}"
-                success, message = self._send_receive_command(command_str)
+                success, message = self._send_receive_command(command_str, still_wanted=still_wanted)
             elif command_type == self.CMD_FAN_SET:
                 command_str = f"{self.CMD_FAN_SET} {args}"
-                success, message = self._send_receive_command(command_str)
+                success, message = self._send_receive_command(command_str, still_wanted=still_wanted)
                 if success: # Update internal state only on success
                     with self.state_lock:
                         self.fan_speed = args
@@ -769,6 +778,10 @@ class BoardConnection:
 
         # Audit trail: one line per command with its outcome
         elapsed = time.monotonic() - started
+        if success is None:
+            log.info(f"CMD chamber={self.chamber_number} serial={self.serial_number} port={self.port} "
+                     f"command='{command_str}' result=SUPERSEDED ({message}) time={elapsed:.2f}s")
+            return None
         if success:
             log.info(f"CMD chamber={self.chamber_number} serial={self.serial_number} port={self.port} "
                      f"sent='{command_str}' result=OK time={elapsed:.2f}s")
@@ -781,14 +794,18 @@ class BoardConnection:
         return success
 
     def _take_pending(self, kind):
-        """(state_lock held) The value of 'leds' or 'fan' to send now, or None.
+        """(state_lock held) (value, generation) of 'leds' or 'fan' to send now, or None.
         Sends when asked explicitly (forced) or when the board has not confirmed it."""
         desired = getattr(self, f"desired_{kind}")
         if desired is None: return None
         if getattr(self, f"_force_{kind}") or desired != getattr(self, f"confirmed_{kind}"):
             setattr(self, f"_force_{kind}", False)
-            return desired
+            return desired, getattr(self, f"_gen_{kind}")
         return None
+
+    def _is_newest(self, kind, generation):
+        with self.state_lock:
+            return getattr(self, f"_gen_{kind}") == generation
 
     def _run_sync(self, board_idx):
         """Send the latest desired LED and fan values that are not confirmed. Requests
@@ -797,19 +814,23 @@ class BoardConnection:
         with self.state_lock:
             self._sync_queued = False; self._sync_running = True
         try:
-            # A reconnect while sending one value clears the confirmation of the value
-            # sent before it, so pass again (at most twice more) until nothing is pending.
-            for _ in range(3):
+            # Pass again while something is pending: a reconnect while sending one value
+            # clears the confirmation of the value sent before it, and a newer request may
+            # have replaced a value during its retries. The inventory picks up any rest.
+            for _ in range(5):
                 sent = False
                 for kind, command in (("leds", self.CMD_SETALL), ("fan", self.CMD_FAN_SET)):
                     with self.state_lock:
-                        value = self._take_pending(kind)
-                    if value is None: continue
+                        taken = self._take_pending(kind)
+                    if taken is None: continue
+                    value, generation = taken
                     sent = True
-                    ok = self._execute_command(command, value, board_idx)
+                    ok = self._execute_command(command, value, board_idx,
+                                               lambda k=kind, g=generation: self._is_newest(k, g))
                     with self.state_lock:
+                        # superseded (None): an earlier attempt may or may not have arrived
                         setattr(self, f"confirmed_{kind}", value if ok else None)
-                    if not ok: return  # board not answering; the rest waits for the retry
+                    if ok is False: return  # board not answering; the rest waits for the retry
                 if not sent: return
         finally:
             with self.state_lock: self._sync_running = False
@@ -916,11 +937,13 @@ class BoardConnection:
         even if the board already confirmed the same values)."""
         with self.state_lock:
             self.desired_leds = tuple(int(v) for v in duty_values); self._force_leds = True
+            self._gen_leds += 1
         self.request_sync(board_idx)
 
     def set_fan_speed_command(self, percentage, board_idx):
         with self.state_lock:
             self.desired_fan = int(percentage); self._force_fan = True
+            self._gen_fan += 1
         self.request_sync(board_idx)
 
     def clear_led_request(self):
@@ -928,6 +951,7 @@ class BoardConnection:
         with self.state_lock:
             self.desired_leds = None
             self._force_leds = False
+            self._gen_leds += 1  # a command being retried for the old request is not sent again
 
     def request_sync(self, board_idx=None):
         """Queue one SYNC unless one is already waiting (it will send the newest values)."""

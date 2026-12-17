@@ -129,5 +129,89 @@ class EnIsAnEditUntilApply(unittest.TestCase):
         self.assertEqual(rig.saved()["chamber_1"]["intensity"]["BLUE"], 30)
 
 
+
+class NoStaleRetransmission(unittest.TestCase):
+    """A command whose reply is lost is retried, but never after a newer request for the
+    same output has arrived: the newer value is sent instead. A command already on the
+    wire when the newer request arrives cannot be taken back; the newer one follows."""
+    def setUp(self):
+        self.rig = Rig(self)
+        self.board = self.rig.board(1)
+        with self.board.lock:
+            self.board._connect()  # already open, as in normal running
+
+    def during_retry(self, *requests, faults=("noreply",)):
+        rig, board = self.rig, self.board
+        rig.faults[board.port] = list(faults)
+        def later():
+            for kind, value in requests:
+                if kind == "leds": board.send_led_command(value, 0)
+                elif kind == "fan": board.set_fan_speed_command(value, 0)
+                else: board.clear_led_request()
+        rig.on_sleep.append(later)
+        return later
+
+    def test_all_lights_off_during_a_retry_is_sent_instead_of_the_old_value(self):
+        self.during_retry(("leds", [0] * 6))
+        self.board.send_led_command([500] * 6, 0); self.rig.run(self.board)
+        self.assertEqual(self.rig.lines(), ["SETALL 500 500 500 500 500 500", "SETALL 0 0 0 0 0 0"])
+        self.assertEqual(self.rig.fw(self.board).duties, [0] * 6)
+        self.assertEqual(self.board.confirmed_leds, (0,) * 6)
+
+    def test_same_when_the_first_write_never_arrived(self):
+        self.during_retry(("leds", [0] * 6), faults=("drop",))
+        self.board.send_led_command([500] * 6, 0); self.rig.run(self.board)
+        self.assertEqual(self.rig.lines(), ["SETALL 500 500 500 500 500 500", "SETALL 0 0 0 0 0 0"])
+
+    def test_scheduled_off_to_on_is_not_delayed_by_resending_off(self):
+        self.during_retry(("leds", [1638, 0, 0, 0, 0, 0]))
+        self.board.send_led_command([0] * 6, 0); self.rig.run(self.board)
+        self.assertEqual(self.rig.lines(), ["SETALL 0 0 0 0 0 0", "SETALL 1638 0 0 0 0 0"])
+
+    def test_fan_change_and_fan_off_during_a_retry(self):
+        self.during_retry(("fan", 80))
+        self.board.set_fan_speed_command(60, 0); self.rig.run(self.board)
+        self.assertEqual(self.rig.lines(), ["FAN_SET 60", "FAN_SET 80"])
+        self.rig.wire.clear()
+        self.during_retry(("fan", 0))
+        self.board.set_fan_speed_command(60, 0); self.rig.run(self.board)
+        self.assertEqual(self.rig.lines(), ["FAN_SET 60", "FAN_SET 0"])
+        self.assertEqual(self.rig.fw(self.board).fan, 0)
+
+    def test_withdrawn_request_is_not_resent(self):
+        # All Lights released for a chamber with no settings while its OFF was being retried
+        self.during_retry(("clear", None))
+        self.board.send_led_command([0] * 6, 0); self.rig.run(self.board)
+        self.assertEqual(self.rig.lines(), ["SETALL 0 0 0 0 0 0"])
+        self.assertIsNone(self.board.desired_leds)
+        self.assertIsNone(self.board.confirmed_leds)  # the first write may or may not have arrived
+
+    def test_several_changes_during_retries_send_each_newest_value_once(self):
+        rig, board = self.rig, self.board
+        rig.faults[board.port] = ["noreply", "noreply"]
+        # 0 arrives in the first retry delay; 300 in the delay after the 0 is written
+        rig.on_sleep.append(lambda: (board.send_led_command([0] * 6, 0), rig.on_write.append(
+            lambda line: rig.on_sleep.append(lambda: board.send_led_command([300] * 6, 0)))))
+        board.send_led_command([500] * 6, 0); rig.run(board)
+        self.assertEqual(rig.lines(), ["SETALL 500 500 500 500 500 500", "SETALL 0 0 0 0 0 0",
+                                       "SETALL 300 300 300 300 300 300"])
+        self.assertEqual(rig.fw(board).duties, [300] * 6)
+
+    def test_request_arriving_while_a_command_is_answered_follows_it(self):
+        rig, board = self.rig, self.board
+        rig.on_write.append(lambda line: board.send_led_command([0] * 6, 0))
+        board.send_led_command([500] * 6, 0); rig.run(board)
+        self.assertEqual(rig.lines(), ["SETALL 500 500 500 500 500 500", "SETALL 0 0 0 0 0 0"])
+
+    def test_a_superseded_command_is_not_reported_as_a_failure(self):
+        app = self.rig.app([self.board], {1: chamber({"RED": 40})})
+        self.during_retry(("leds", [0] * 6))
+        self.board.send_led_command([500] * 6, 0); self.rig.pump(app)
+        self.assertNotIn(self.board, app.board_failing_since)
+        log = open(self.rig.tmp + "/app.log").read()
+        self.assertIn("superseded", log)
+        self.assertNotIn("result=FAILED", log)
+
+
 if __name__ == "__main__":
     unittest.main()
