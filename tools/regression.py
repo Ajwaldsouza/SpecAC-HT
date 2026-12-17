@@ -181,7 +181,8 @@ def enable_schedule(chamber, channel, on_hhmm, off_hhmm):
     set_entry(app.channel_time_entries[(i, channel, "on")], on_hhmm)
     set_entry(app.channel_time_entries[(i, channel, "off")], off_hhmm)
     app.channel_schedule_vars[(i, channel)].set(True)
-    app.update_channel_schedule(i, channel)
+    app.update_channel_schedule(i, channel)  # only an edit: Apply commits it
+    app.apply_board_settings(i)
 
 
 def panel_text(chamber):
@@ -274,7 +275,7 @@ def scenario():
     check("3c All Lights ON restores the values", ok, sim.status())
     yield wait(boards_idle, 10)
     # Chambers 10 and 11 were never given values: they run their own saved values.
-    # Apply All and ticking En must not turn their blank panels into 0%.
+    # Apply All must not turn their blank panels into 0%, and ticking En is only an edit.
     sim.board(10).duties = [7] * 6; sim.board(11).duties = [9] * 6
     before_10, before_11 = len(writes(sim.board(10))), len(writes(sim.board(11)))
     set_entry(app.led_entries[index_of(1), "RED"], levels_1[2])  # nothing else changed
@@ -284,18 +285,20 @@ def scenario():
     set_entry(app.channel_time_entries[(i11, "BLUE", "on")], "0800")
     set_entry(app.channel_time_entries[(i11, "BLUE", "off")], "2000")
     app.channel_schedule_vars[(i11, "BLUE")].set(True)
-    warned = len([d for d in dialogs if d[0] == "showwarning"])
     app.update_channel_schedule(i11, "BLUE")
     yield pause(0.5); yield wait(boards_idle, 10)
+    title_11 = app.board_frames[i11].cget("text")
+    app.channel_schedule_vars[(i11, "BLUE")].set(False)  # take the edit back
+    app.update_channel_schedule(i11, "BLUE")
     check("3d Apply All and En leave chambers that were never set alone (blank, not 0)",
           sim.board(10).duties == [7] * 6 and sim.board(11).duties == [9] * 6
           and len(writes(sim.board(10))) == before_10 and len(writes(sim.board(11))) == before_11
           and 10 not in app.chamber_settings and 11 not in app.chamber_settings
-          and ui_levels(10) == [""] * 6 and not app.channel_schedule_vars[(i11, "BLUE")].get()
-          and len([d for d in dialogs if d[0] == "showwarning"]) == warned + 1
+          and ui_levels(10) == [""] * 6 and "unapplied" in title_11
+          and "unapplied" not in app.board_frames[i11].cget("text")
           and "(not set)" in app.board_frames[index_of(10)].cget("text")
           and "(not set)" not in app.board_frames[index_of(1)].cget("text"),
-          f"10: {sim.board(10).duties}, 11: {sim.board(11).duties}, screen 10 {ui_levels(10)}")
+          f"10: {sim.board(10).duties}, 11: {sim.board(11).duties}, screen 10 {ui_levels(10)}, title 11 {title_11!r}")
 
     # 4. Schedules: chamber 2 RED 08:00-20:00, BLUE overnight 20:00-08:00
     set_clock("07:59")

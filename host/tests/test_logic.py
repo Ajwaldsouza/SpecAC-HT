@@ -711,13 +711,10 @@ class UnconfiguredChambers(unittest.TestCase):
         self.assertEqual(self.sent(self.new_board), ["SETALL 0 0 0 0 0 0"])
         self.assertNotIn(8, self.app.chamber_settings)
 
-    def test_en_on_a_chamber_not_set_is_refused(self):
-        from unittest.mock import patch
+    def test_en_on_a_chamber_not_set_is_an_edit_that_sends_nothing(self):
         self.app.channel_schedule_vars[1, "RED"].set(True)
-        with patch.object(gui.messagebox, "showwarning") as warn:
-            self.app.update_channel_schedule(1, "RED")
-        warn.assert_called_once()
-        self.assertFalse(self.app.channel_schedule_vars[1, "RED"].get())
+        self.app.update_channel_schedule(1, "RED")
+        self.assertTrue(self.app.channel_schedule_vars[1, "RED"].get())  # kept as an edit for Apply
         self.assertEqual(self.sent(self.new_board), [])
         self.assertNotIn(8, self.app.chamber_settings)
 
