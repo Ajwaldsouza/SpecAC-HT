@@ -204,8 +204,7 @@ class Rig:
         app.board_frames = []
         app.board_status_labels = {i: Mock() for i in range(len(boards))}
         app.background_operations = {}
-        app.board_stall_reported = set()
-        app.board_failing_since, app.board_last_ok, app._probe_failures_logged = {}, {}, set()
+        app._init_status_state()
         app.alerts = []
         app.alert_var = Var()
         app.status_messages = []

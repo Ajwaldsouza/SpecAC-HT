@@ -454,8 +454,8 @@ def scenario():
           str({c: panel_text(c) for c in (1, 2, 3)}))
     sim.mute(2)
     app.toggle_all_lights()  # on again
-    ok = yield wait(lambda: panel_text(2).startswith("No response since"), 25)
-    check("10b a muted chamber shows 'No response since' in its own panel", ok, panel_text(2))
+    ok = yield wait(lambda: panel_text(2).startswith("Not responding since"), 25)
+    check("10b a muted chamber shows 'Not responding since' in its own panel", ok, panel_text(2))
     check("10c the other chambers still show OK", all(panel_text(c).startswith("OK") for c in (1, 3)),
           str({c: panel_text(c) for c in (1, 3)}))
     check("10d the failure is logged with its retries",

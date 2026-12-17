@@ -11,6 +11,7 @@ import re
 import logging
 import logging.handlers
 import shutil
+from collections import namedtuple
 from serial.tools import list_ports # type: ignore
 from datetime import datetime # No need for timedelta here
 # Removed ThreadPoolExecutor from BoardConnection, using direct threads for simplicity now
@@ -57,6 +58,21 @@ TIMINGS = {
 }
 # Delta EFC0812DB-F00: only guaranteed to start from a stop at 30% duty or more (docs/HARDWARE.md).
 FAN_START_MIN = 30
+# A health check counts for the panel only while it is at most this old: two 30 s
+# inventory passes plus 10 s, so one late or missed check does not make the panel flap.
+HEALTH_FRESH_SECONDS = 2 * 30 + 10
+MISMATCH_RESENDS_PER_HOUR = 3  # automatic resends for a fan readback that differs, per board
+
+
+def fan_readback_consistent(target, observed):
+    """Does a FAN_STATUS duty agree with the fan speed the board confirmed? The firmware
+    stores int(p/100*65535); MicroPython rounds that to the PWM compare register and
+    recomputes duty_u16() from it; FAN_STATUS truncates. Worked out for every p from 0
+    to 100 at TOP 4999 and 5999: p reads back as p or p-1, never anything else. So 1%
+    cannot be told from off by its duty (only by its rpm)."""
+    if target <= 0:
+        return observed == 0
+    return observed in (target - 1, target)
 CMD_MESSAGES = {
     'scan_start': "Scanning for boards...", 'scan_complete': "Board scan complete",
     'apply_start': "Applying settings...", 'apply_complete': "Settings applied",
@@ -517,6 +533,13 @@ class BoardsDetected(GUIAction):
     def __init__(self, boards, error=None):
         self.boards = boards
         self.error = error
+Fault = namedtuple("Fault", "since message no_answer text")  # an open failure of one kind, for a panel
+
+
+def clock_text(seconds):
+    return time.strftime("%H:%M", time.localtime(seconds))
+
+
 class CommandComplete(GUIAction):
     def __init__(self, board, command_type, success, message, extra_info=None):
         self.board = board  # the BoardConnection, so a result can't land on the wrong panel after a rescan
@@ -557,7 +580,6 @@ class BoardConnection:
     CMD_FAN_SET = "FAN_SET"
     CMD_SYNC = "SYNC"  # queue item: send whatever is desired and not yet confirmed
     CMD_PROBE = "PROBE"  # queue item: read-only FAN_STATUS health check
-    FAN_READBACK_TOLERANCE = 2  # the firmware truncates twice, so 40% reads back as 39%
     RPM_PER_PULSE_PER_SECOND = 30  # Delta fan: 2 tach pulses per turn
     RESP_OK = b"OK" # Use bytes for direct comparison
     RESP_ERR_PREFIX = b"ERR:" # Use bytes
@@ -597,10 +619,18 @@ class BoardConnection:
         self._unreachable = False   # the last command got no answer at all: skip this pass's health check
         # Health check (FAN_STATUS, read-only, nothing written to flash):
         self._probe_queued = False
+        # A reading counts only on the connection it was taken on (conn_id) and only for the
+        # fan value acknowledged when it was taken (_fan_ack_seq changes with every fan OK).
+        self.conn_id = 0
+        self._fan_ack_seq = 0
+        self.leds_acked_at = None      # time of the last SETALL OK (LED output itself is never measured)
         self.observed_fan = None; self.observed_rpm = None; self.observed_at = None
-        self.stall_count = 0           # checks in a row with the fan driven but 0 rpm
-        self.readback_suspect = False  # the readback stays off after one resend: not resent again
+        self.observed_conn = None; self.observed_seq = None
+        self.stall_count = 0           # valid checks in a row with the fan driven but 0 rpm
+        self.readback_suspect = False  # the same readback after one resend: not resent again
         self._mismatch_seen = None     # (confirmed, observed) already resent once
+        self._mismatch_resends = []    # times of automatic resends for a differing readback
+        self.resends_stopped = False   # more than MISMATCH_RESENDS_PER_HOUR: stop until Apply or a new connection
         self.command_queue = queue.Queue()
         self.command_processor_thread = None
         self.stop_event = threading.Event()
@@ -658,6 +688,8 @@ class BoardConnection:
             with self.state_lock:
                 had = self.confirmed_leds is not None or self.confirmed_fan is not None
                 self.confirmed_leds = None; self.confirmed_fan = None
+                self.conn_id += 1  # readings and confirmations from before are no longer valid
+                self._reset_readback_watch_locked()
             if had:
                 log.info(f"[{self.label}] reconnected: its values will be sent again")
             return True
@@ -689,12 +721,20 @@ class BoardConnection:
         if line == self.RESP_OK: return True, "Success"
         raise IOError(f"Unexpected response: {line!r}")
 
+    MAX_PULSES_PER_SECOND = 250  # 7500 rpm: about twice the fan's top speed
+
     def _parse_fan_status(self, line):
-        """Reply parser for FAN_STATUS: 'FAN:<percent>:<pulses per second>'."""
+        """Reply parser for FAN_STATUS: 'FAN:<percent>:<pulses per second>'. A reply out of
+        range (duty outside 0-100, pulses outside 0-250) is a failed check: the board
+        answered, so it is not retried."""
         parts = line.split(b":")
         if len(parts) == 3 and parts[0] == b"FAN":
-            try: return True, (int(parts[1]), int(parts[2]))
+            try: percent, pulses = int(parts[1]), int(parts[2])
             except ValueError: pass
+            else:
+                if 0 <= percent <= 100 and 0 <= pulses <= self.MAX_PULSES_PER_SECOND:
+                    return True, (percent, pulses)
+                return False, f"Board Error: impossible reply {line.decode(errors='replace')}"
         raise IOError(f"Unexpected response: {line!r}")
 
     def _send_receive_command(self, command_str, parse=None, still_wanted=None):
@@ -837,6 +877,8 @@ class BoardConnection:
                     with self.state_lock:
                         # superseded (None): an earlier attempt may or may not have arrived
                         setattr(self, f"confirmed_{kind}", value if ok else None)
+                        if ok and kind == "fan": self._fan_ack_seq += 1
+                        if ok and kind == "leds": self.leds_acked_at = time.time()
                     if ok is False:
                         if self._unreachable:
                             return  # no answer: the other output waits for the next pass
@@ -848,10 +890,11 @@ class BoardConnection:
 
     def _run_probe(self, board_idx):
         """Health check: read the fan duty and speed (FAN_STATUS writes nothing to flash).
-        A duty that differs from the confirmed fan speed means the board reset (and restored
-        older values) or was changed by something else: both values are sent again, once.
-        If the same difference is still there after that, it is reported, not resent again,
-        so a board whose readback is simply off cannot wear out its flash."""
+        A duty that does not agree with the confirmed fan speed means the board reset (and
+        restored older values) or was changed by something else: both values are sent
+        again. The same difference again after that is reported, not resent; and a board
+        gets at most MISMATCH_RESENDS_PER_HOUR such resends, then a person must look (its
+        flash is written on every command). Apply or a new connection watch it again."""
         with self.state_lock:
             self._probe_queued = False
         if self._unreachable:
@@ -863,30 +906,46 @@ class BoardConnection:
             self.gui_queue.put(ProbeResult(self, False, reply))
             return
         percent, pulses = reply
-        resend = first_report = False
+        now = time.time()
+        resend = stopped_now = False
         with self.state_lock:
-            self.observed_fan, self.observed_rpm = percent, pulses * self.RPM_PER_PULSE_PER_SECOND
-            self.observed_at = time.time()
-            self.stall_count = self.stall_count + 1 if percent > 0 and pulses == 0 else 0
             expected = self.confirmed_fan
-            if expected is not None and abs(expected - percent) > self.FAN_READBACK_TOLERANCE:
-                if self._mismatch_seen == (expected, percent):
-                    first_report = not self.readback_suspect
-                    self.readback_suspect = True
+            driven = expected if expected is not None else percent
+            self.observed_fan, self.observed_rpm = percent, pulses * self.RPM_PER_PULSE_PER_SECOND
+            self.observed_at, self.observed_conn, self.observed_seq = now, self.conn_id, self._fan_ack_seq
+            self.stall_count = self.stall_count + 1 if driven > 0 and pulses == 0 else 0
+            if expected is None or fan_readback_consistent(expected, percent):
+                self._mismatch_seen = None; self.readback_suspect = False
+            elif self._mismatch_seen == (expected, percent):
+                self.readback_suspect = True
+            elif not self.resends_stopped:
+                self._mismatch_resends = [t for t in self._mismatch_resends if now - t < 3600]
+                if len(self._mismatch_resends) >= MISMATCH_RESENDS_PER_HOUR:
+                    self.resends_stopped = stopped_now = True
                 else:
+                    self._mismatch_resends.append(now)
                     self._mismatch_seen = (expected, percent)
                     self.confirmed_leds = self.confirmed_fan = None
                     resend = True
-            else:
-                self._mismatch_seen = None; self.readback_suspect = False
         if resend:
             log.warning(f"[{self.label}] fan reads {percent}% but {expected}% was confirmed: "
                         "the board reset or was changed; sending its values again")
-        elif self.readback_suspect and first_report:
-            log.error(f"[{self.label}] fan still reads {percent}% after resending {expected}%: not resent again")
+        elif stopped_now:
+            log.error(f"[{self.label}] fan readback keeps changing ({percent}% against {expected}%): "
+                      f"{MISMATCH_RESENDS_PER_HOUR} resends in an hour, no more until Apply or a new connection")
         if not pending_before and self.needs_sync():  # this check found a reset, or reconnected
             self.request_sync(board_idx)
         self.gui_queue.put(ProbeResult(self, True))
+
+    def _reset_readback_watch_locked(self):
+        self._mismatch_seen = None; self.readback_suspect = False
+        self._mismatch_resends = []; self.resends_stopped = False
+
+    def reset_readback_watch(self):
+        """(GUI thread) An operator applied values to this board: resend on a differing
+        readback again."""
+        with self.state_lock:
+            self._reset_readback_watch_locked()
 
     def request_probe(self, board_idx=None):
         """Queue one health check, unless one is waiting. It runs after any values being
@@ -1016,10 +1075,7 @@ class LEDControlGUI:
         self.board_frames = []
         self.led_entries = {}
         self.board_status_labels = {}   # board index -> status line inside the chamber panel
-        self.board_failing_since = {}   # BoardConnection -> (time text of its first failure in a row, panel text or None)
-        self.board_last_ok = {}         # BoardConnection -> (time text, time) of its last confirmed command or check
-        self.board_stall_reported = set()
-        self._probe_failures_logged = set()
+        self._init_status_state()
         self.chamber_to_board_idx = {}
         self.serial_to_board_idx = {}
         self.master_on = True
@@ -1349,7 +1405,7 @@ class LEDControlGUI:
             except tk.TclError: pass
         self.board_frames = []
         self.led_entries.clear(); self.channel_time_entries.clear()
-        self.board_status_labels.clear(); self.board_failing_since.clear()
+        self.board_status_labels.clear(); self.board_faults.clear()
         self.channel_schedule_vars.clear(); self.channel_schedule_frames.clear(); self.channel_en_buttons.clear()
         self.chamber_to_board_idx.clear(); self.serial_to_board_idx.clear()
         self.last_schedule_state.clear()  # chamber_settings is kept: it is keyed by chamber number
@@ -1598,7 +1654,7 @@ class LEDControlGUI:
             try: frame.destroy()
             except tk.TclError: pass
         self.board_frames = []; self.led_entries.clear(); self.channel_time_entries.clear()
-        self.board_status_labels.clear(); self.board_failing_since.clear()
+        self.board_status_labels.clear(); self.board_faults.clear()
         self.channel_schedule_vars.clear(); self.channel_schedule_frames.clear(); self.channel_en_buttons.clear()
         self.chamber_to_board_idx.clear(); self.serial_to_board_idx.clear()
         self.last_schedule_state.clear()
@@ -1674,6 +1730,7 @@ class LEDControlGUI:
         problems, not_set = [], []
         for i, board in enumerate(self.boards):
             outcome, message = self.commit_screen_to_settings(i)
+            if outcome == "ok": board.reset_readback_watch()
             if outcome == "error": problems.append(message)
             elif outcome == "not set": not_set.append(str(board.chamber_number or i + 1))
         self.restore_light_outputs()
@@ -1707,6 +1764,7 @@ class LEDControlGUI:
             messagebox.showerror("Cannot apply", problem + "\n\nTimes must be four digits (HHMM). Nothing was sent.")
             return
         chamber = self.boards[board_idx].chamber_number or (board_idx + 1)
+        self.boards[board_idx].reset_readback_watch()
         self.set_status(f"Applying settings to Chamber {chamber}...")
         self.apply_settings_to_multiple_boards([board_idx])
         self.save_settings()
@@ -2208,7 +2266,7 @@ class LEDControlGUI:
                     log.info(f"[{board.label}] USB board detected")
                 else:
                     log.warning(f"[{board.label}] USB board disconnected")
-                    self.board_failing_since.pop(board, None)
+                    self.board_faults.pop(board, None)
                 # An observed disconnect may be a power cycle. Reconfirm on return.
                 with board.state_lock:
                     board.confirmed_leds = board.confirmed_fan = None
@@ -2222,40 +2280,86 @@ class LEDControlGUI:
                 board.request_probe(idx)  # after the resend, on the same queue
             self.refresh_panel_status(idx)
 
+    def _init_status_state(self):
+        # BoardConnection -> {"leds" | "fan" | "probe": Fault}. A failure is cleared only by
+        # a success of the same kind: a LED command by a LED command, a check by a check.
+        self.board_faults = {}
+        self._episodes = {}  # (BoardConnection, kind) -> time it began: alerts once per episode
+
+    def _set_fault(self, board, kind, message, no_answer, text=None):
+        faults = self.board_faults.setdefault(board, {})
+        old = faults.get(kind)
+        faults[kind] = Fault(old.since if old else time.time(), message, no_answer, text)
+        return old is None
+
+    def _clear_fault(self, board, kind):
+        return self.board_faults.get(board, {}).pop(kind, None) is not None
+
+    def _episode(self, board, kind, active, alert, chamber):
+        """Raise an alert when a condition begins; log when it ends. Dismissing the alert
+        does not bring it back while the same condition lasts."""
+        key = (board, kind)
+        if active and key not in self._episodes:
+            self._episodes[key] = time.time()
+            self.raise_alert(f"Chamber {chamber}: {alert}")
+        elif not active and key in self._episodes:
+            del self._episodes[key]
+            log.info(f"[{board.label}] {kind} cleared at {clock_text(time.time())}")
+
     def panel_status(self, board):
-        """(text, colour) for a chamber panel's status line, from what the app knows."""
+        """(text, colour) for a chamber panel's status line. Green only when, on this
+        connection, the board confirmed every value it should have, a health check
+        taken after the fan value was confirmed read it back consistently at most
+        HEALTH_FRESH_SECONDS ago, the fan turns and no failure is open. The LED output
+        itself is never measured, and the text says so."""
         c = self.cached_colors
         if not board.present:
             return "Disconnected, checking every 30 s", c['error']
-        failing = self.board_failing_since.get(board)
-        if failing:
-            since, text = failing
-            return text or f"No response since {since}, retrying", c['error']
+        faults = self.board_faults.get(board, {})
+        no_answer = sorted((f for f in faults.values() if f.no_answer), key=lambda f: f.since)
+        if no_answer:
+            first = no_answer[0]
+            return first.text or f"Not responding since {clock_text(first.since)}, retrying", c['error']
+        errors = []
+        for kind, name in (("leds", "LED driver error"), ("fan", "Fan error"), ("probe", "Health check error")):
+            if kind in faults:
+                errors.append(f"{name} since {clock_text(faults[kind].since)}: {faults[kind].message}")
+        if errors:
+            if "leds" in faults and "fan" not in faults:
+                errors[0] += " (fan still set and checked)"
+            return "; ".join(errors)[:110], c['error']
+        now = time.time()
         with board.state_lock:
             fan, rpm, seen = board.observed_fan, board.observed_rpm, board.observed_at
-            stalled, suspect = board.stall_count >= 2, board.readback_suspect
-            desired = board.desired_leds is not None or board.desired_fan is not None
+            current = seen is not None and board.observed_conn == board.conn_id and board.observed_seq == board._fan_ack_seq
+            fresh = current and now - seen <= HEALTH_FRESH_SECONDS
+            stalled, suspect, stopped = board.stall_count >= 2, board.readback_suspect, board.resends_stopped
+            confirmed_fan, desired_fan, desired_leds = board.confirmed_fan, board.desired_fan, board.desired_leds
+            leds_at = board.leds_acked_at
+            desired = desired_leds is not None or desired_fan is not None
             sending = board._sync_queued or board._sync_running or (desired and (
                 board._force_leds or board._force_fan or
-                (board.desired_leds is not None and board.desired_leds != board.confirmed_leds) or
-                (board.desired_fan is not None and board.desired_fan != board.confirmed_fan)))
-        readout = f" · fan {fan}% {rpm} rpm" if seen else ""
+                (desired_leds is not None and desired_leds != board.confirmed_leds) or
+                (desired_fan is not None and desired_fan != confirmed_fan)))
+        driven = confirmed_fan if confirmed_fan is not None else fan
         if stalled:
-            return f"Fan reads 0 rpm at {fan}%: check fan or tach", c['warning']
-        if suspect:
-            return f"Fan reads {fan}%, not the value sent: check board", c['warning']
+            return f"Fan reads 0 rpm at {driven}%: check fan or tach", c['warning']
+        if stopped:
+            return "Fan readback keeps changing: automatic resends stopped. Check cable and power, then Apply", c['warning']
+        if suspect or (current and confirmed_fan is not None and not fan_readback_consistent(confirmed_fan, fan)):
+            return f"Fan reads {fan}%, not the {confirmed_fan}% sent: check board", c['warning']
         if sending:
             return "Sending...", c['normal']
+        if not fresh:
+            if current:
+                return f"Health check overdue (last at {clock_text(seen)})", c['normal']
+            return "Health check pending", c['normal']
+        readout = f"fan {fan}% {rpm} rpm at {clock_text(seen)}"
         if not desired:
             configured = board.chamber_number in self.chamber_settings
-            return ("No commands sent yet" if configured else "Not set: board keeps its own values") + readout, c['normal']
-        last = self.board_last_ok.get(board)
-        if last is None:
-            return "Sending...", c['normal']
-        stamp, when = last
-        if time.time() - when > 2.5 * TIMINGS['reconcile'] / 1000:
-            return f"Confirmed {stamp}, not checked since", c['normal']
-        return f"OK {stamp}{readout}", c['success']
+            return ("No commands sent yet" if configured else "Not set: board keeps its own values") + " · " + readout, c['normal']
+        leds = f"LEDs sent {clock_text(leds_at)} (not measured)" if desired_leds is not None and leds_at else "LEDs: board's own values"
+        return f"OK · {leds} · {readout}", c['success']
 
     def mark_not_present(self, board):
         """A command found the board on no USB port. The next inventory pass brings it back
@@ -2263,7 +2367,7 @@ class LEDControlGUI:
         if board.present:
             log.warning(f"[{board.label}] USB board disconnected")
         board.present = False
-        self.board_failing_since.pop(board, None)
+        self.board_faults.pop(board, None)
 
     def refresh_panel_status(self, idx):
         label = self.board_status_labels.get(idx)
@@ -2273,36 +2377,42 @@ class LEDControlGUI:
             if label.winfo_exists(): label.config(text=text, foreground=colour)
         except tk.TclError: pass
 
+    def _record_failure(self, board, kind, message):
+        """A failed command or check: no answer, or the board answered with an error."""
+        if message.startswith("Board not connected"):
+            self.mark_not_present(board); return
+        if message.startswith("Could not list"):
+            first = self._set_fault(board, kind, message, True)
+            since = clock_text(self.board_faults[board][kind].since)
+            self.board_faults[board][kind] = self.board_faults[board][kind]._replace(
+                text=f"Cannot list USB ports since {since}, retrying")
+        elif message.startswith("Board Error"):
+            first = self._set_fault(board, kind, message[len("Board Error: "):], False)
+        else:
+            first = self._set_fault(board, kind, message, True)
+        if first and kind == "probe":
+            log.warning(f"[{board.label}] health check failed: {message}")
+
     def _handle_probe_result(self, action):
         board = action.board
         if board not in self.boards: return
         idx = self.boards.index(board)
         chamber = board.chamber_number or (idx + 1)
         if action.success:
-            self.board_failing_since.pop(board, None)
-            self.board_last_ok[board] = (datetime.now().strftime("%H:%M"), time.time())
+            if self._clear_fault(board, "probe"):
+                log.info(f"[{board.label}] health check answers again")
             with board.state_lock:
-                stalled, fan, suspect = board.stall_count >= 2, board.observed_fan, board.readback_suspect
-            if stalled and board not in self.board_stall_reported:
-                self.board_stall_reported.add(board)
-                log.warning(f"[{board.label}] fan driven at {fan}% but its tach reads 0 rpm")
-                self.raise_alert(f"Chamber {chamber}: fan at {fan}% reads 0 rpm (stalled, or tach not wired)")
-            elif not stalled and board in self.board_stall_reported:
-                self.board_stall_reported.discard(board)
-                log.info(f"[{board.label}] fan turning again")
-            if suspect:
-                self.raise_alert(f"Chamber {chamber}: fan reads {fan}% after resending; not resent again")
-        elif action.message.startswith("Board not connected"):
-            self.mark_not_present(board)
+                stalled, stopped = board.stall_count >= 2, board.resends_stopped
+                fan, target, suspect = board.observed_fan, board.confirmed_fan, board.readback_suspect
+            driven = target if target is not None else fan
+            self._episode(board, "stall", stalled, f"fan at {driven}% reads 0 rpm (stalled, or tach not wired)", chamber)
+            self._episode(board, "readback", suspect,
+                          f"fan reads {fan}%, not the {target}% sent, after resending; not resent again", chamber)
+            self._episode(board, "resends stopped", stopped,
+                          "fan readback keeps changing by itself; automatic resends stopped. "
+                          "Check its cable and power, then press Apply", chamber)
         else:
-            if True:
-                now_text = datetime.now().strftime("%H:%M")
-                since = self.board_failing_since.get(board, (now_text, None))[0]
-                self.board_failing_since[board] = (since, None)
-                if board.label not in self._probe_failures_logged:
-                    self._probe_failures_logged.add(board.label)
-                    log.warning(f"[{board.label}] health check failed: {action.message}")
-        if action.success: self._probe_failures_logged.discard(board.label)
+            self._record_failure(board, "probe", action.message)
         self.refresh_panel_status(idx)
 
     def _handle_command_result(self, action):
@@ -2312,10 +2422,9 @@ class LEDControlGUI:
         idx = self.boards.index(action.board)
         chamber = action.board.chamber_number or (idx + 1)
         prefix = f"Chamber {chamber}:"
-        now_text = datetime.now().strftime("%H:%M")
+        kind = "leds" if action.command_type == BoardConnection.CMD_SETALL else "fan"
         if action.success:
-            self.board_failing_since.pop(action.board, None)
-            self.board_last_ok[action.board] = (now_text, time.time())
+            self._clear_fault(action.board, kind)
             msg = f"{prefix} "
             if action.command_type == BoardConnection.CMD_SETALL: msg += "LEDs updated."
             elif action.command_type == BoardConnection.CMD_FAN_SET: msg += "Fan updated."
@@ -2323,16 +2432,7 @@ class LEDControlGUI:
             if action.extra_info: msg += f" ({action.extra_info})"
             self.set_status(msg)
         else:
-            since = self.board_failing_since.get(action.board, (now_text, None))[0]
-            if action.message.startswith("Board not connected"):
-                self.mark_not_present(action.board)
-            elif action.message.startswith("Could not list"):
-                self.board_failing_since[action.board] = (since, f"Cannot list USB ports since {since}, retrying")
-            elif action.message.startswith("Board Error"):
-                self.board_failing_since[action.board] = (
-                    since, f"Board error {now_text}, retrying: {action.message[len('Board Error: '):]}"[:50])
-            else:
-                self.board_failing_since[action.board] = (since, None)
+            self._record_failure(action.board, kind, action.message)
             self.set_status(f"{prefix} {action.command_type} failed - {action.message}", True)
         self.refresh_panel_status(idx)
 

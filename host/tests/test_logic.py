@@ -444,8 +444,7 @@ def bare_app(boards, chamber_settings=None):
     app.background_operations = {}
     app.cached_colors = gui.UI_COLORS
     app.chamber_settings = chamber_settings or {}
-    app.board_failing_since, app.board_last_ok = {}, {}
-    app.board_stall_reported, app._probe_failures_logged = set(), set()
+    app._init_status_state()
     app.alerts = []; app.alert_var = Mock()
     return app
 

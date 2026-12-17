@@ -207,7 +207,7 @@ class NoStaleRetransmission(unittest.TestCase):
         app = self.rig.app([self.board], {1: chamber({"RED": 40})})
         self.during_retry(("leds", [0] * 6))
         self.board.send_led_command([500] * 6, 0); self.rig.pump(app)
-        self.assertNotIn(self.board, app.board_failing_since)
+        self.assertEqual(app.board_faults.get(self.board, {}), {})
         log = open(self.rig.tmp + "/app.log").read()
         self.assertIn("superseded", log)
         self.assertNotIn("result=FAILED", log)
@@ -258,6 +258,150 @@ class LedAndFanAreIndependent(unittest.TestCase):
         rig.inventory(self.app)
         self.assertEqual(rig.lines(), ["SETALL 0 0 0 0 0 0", "FAN_SET 60", "FAN_SET 60", "FAN_STATUS"])
         self.assertEqual(rig.fw(board).duties, [0] * 6)
+
+
+
+class StatusTellsTheTruth(unittest.TestCase):
+    """Green means: on this connection the board confirmed every value it should have,
+    a health check newer than the fan value read it back consistently within the last
+    70 s, the fan turns, and no failure of any kind is open. LED output is never
+    measured, and the text says so."""
+    def setUp(self):
+        self.rig = Rig(self)
+        self.board = self.rig.board(1)
+        self.app = self.rig.app([self.board], {1: chamber({"RED": 40})})
+        self.board.send_led_command([0, 0, 1638, 0, 0, 0], 0); self.board.set_fan_speed_command(50, 0)
+        self.rig.inventory(self.app)
+        self.rig.wire.clear()
+
+    def status(self):
+        return self.app.panel_status(self.board)
+
+    def assertGreen(self):
+        text, colour = self.status()
+        self.assertEqual(colour, gui.UI_COLORS["success"], text)
+        return text
+
+    def assertNotGreen(self):
+        text, colour = self.status()
+        self.assertNotEqual(colour, gui.UI_COLORS["success"], text)
+        self.assertFalse(text.startswith("OK"), text)
+        return text
+
+    def test_green_text_says_what_was_measured(self):
+        text = self.assertGreen()
+        self.assertIn("LEDs sent", text); self.assertIn("not measured", text)
+        self.assertIn("fan 50% ", text); self.assertIn(" rpm at ", text)
+
+    def test_health_check_older_than_70_s_is_overdue(self):
+        self.rig.time[0] += 71
+        self.assertIn("overdue", self.assertNotGreen())
+        self.rig.inventory(self.app)
+        self.assertGreen()
+
+    def test_one_late_check_does_not_flap(self):
+        self.rig.time[0] += 65  # one missed 30 s pass and a slow one
+        self.assertGreen()
+
+    def test_reconnect_makes_the_old_readout_worthless(self):
+        with self.board.lock:
+            self.board._disconnect(); self.board._connect()
+        self.assertNotGreen()
+        self.rig.inventory(self.app)  # resends (the board may have reset), then checks
+        self.assertEqual(self.rig.lines(), [setall(RED=40), "FAN_SET 50", "FAN_STATUS"])
+        self.assertGreen()
+
+    def test_readout_from_before_a_fan_change_is_not_shown(self):
+        self.board.set_fan_speed_command(80, 0); self.rig.pump(self.app)
+        text = self.assertNotGreen()
+        self.assertIn("pending", text); self.assertNotIn("50%", text)
+        self.rig.inventory(self.app)
+        self.assertIn("fan 80% ", self.assertGreen())
+
+    def test_failed_health_check_is_not_cleared_by_a_command(self):
+        self.rig.faults[self.board.port] = ["drop"] * 3
+        self.rig.inventory(self.app)
+        self.assertIn("Not responding", self.assertNotGreen())
+        self.board.send_led_command([0] * 6, 0); self.rig.pump(self.app)
+        self.assertIn("Not responding", self.assertNotGreen())
+        self.rig.inventory(self.app)
+        self.assertGreen()
+
+    def test_impossible_fan_replies_are_failed_checks(self):
+        for reply in (b"FAN:-1:0", b"FAN:101:0", b"FAN:50:-1", b"FAN:50:999", b"FAN:250:3"):
+            self.rig.wire.clear()
+            self.rig.fw(self.board).status_reply = reply
+            self.rig.inventory(self.app)
+            self.assertEqual(self.rig.lines(), ["FAN_STATUS"], reply)  # answered, so not retried
+            self.assertIn("Health check error", self.assertNotGreen())
+            self.assertEqual(self.board.observed_fan, 50)
+        self.rig.fw(self.board).status_reply = None
+        self.rig.inventory(self.app)
+        self.assertGreen()
+
+    def test_readback_rule_is_the_firmware_arithmetic(self):
+        def readback(p, top):
+            cc = (int(p / 100 * 65535) * (top + 1) + 32767) // 65535
+            return int((cc * 65535 + (top + 1) // 2) // (top + 1) / 65535 * 100)
+        for top in (4999, 5999):
+            for p in range(101):
+                self.assertTrue(gui.fan_readback_consistent(p, readback(p, top)), (p, top))
+        for p in range(2, 101):
+            self.assertFalse(gui.fan_readback_consistent(p, 0), p)        # a reset to off is seen
+            self.assertFalse(gui.fan_readback_consistent(p, p - 2), p)
+        for p in range(0, 100):
+            self.assertFalse(gui.fan_readback_consistent(p, p + 1), p)
+        self.assertTrue(gui.fan_readback_consistent(1, 0))  # 1% cannot be told from off by duty
+
+    def test_fan_driven_but_reading_0_percent_and_0_rpm_is_a_stall(self):
+        self.board.set_fan_speed_command(1, 0); self.rig.pump(self.app)
+        self.rig.fw(self.board).tach_ok = False  # 1% does not turn a Delta fan
+        self.rig.inventory(self.app)
+        self.assertEqual([a for a in self.app.alerts if "0 rpm" in a], [])  # may still be spinning up
+        self.rig.inventory(self.app); self.rig.inventory(self.app)
+        self.assertEqual(len([a for a in self.app.alerts if "0 rpm" in a]), 1)
+        self.assertIn("check fan or tach", self.assertNotGreen())
+
+    def test_readback_that_keeps_changing_is_resent_at_most_three_times_an_hour(self):
+        fw = self.rig.fw(self.board)
+        for i in range(8):
+            fw.status_reply = b"FAN:0:0" if i % 2 == 0 else b"FAN:30:100"
+            self.rig.inventory(self.app)
+        self.assertEqual(self.rig.writes().count("FAN_SET 50"), 3)
+        self.assertEqual(len([a for a in self.app.alerts if "keeps changing" in a]), 1)
+        self.assertIn("resends stopped", self.assertNotGreen())
+        self.rig.time[0] += 3700  # an hour later: still stopped until someone looks
+        fw.status_reply = b"FAN:0:0"; self.rig.wire.clear()
+        self.rig.inventory(self.app)
+        self.assertEqual(self.rig.writes(), [])
+        self.app.apply_board_settings(0); self.rig.pump(self.app)  # the operator applies: watched again
+        self.rig.wire.clear()
+        fw.status_reply = None
+        self.rig.inventory(self.app)
+        self.assertGreen()
+
+    def test_an_alert_is_raised_once_per_episode(self):
+        fw = self.rig.fw(self.board)
+        fw.status_reply = b"FAN:10:100"
+        for _ in range(2): self.rig.inventory(self.app)
+        self.assertEqual(len([a for a in self.app.alerts if "not the 50% sent" in a]), 1)
+        self.app.clear_alerts()
+        for _ in range(3): self.rig.inventory(self.app)
+        self.assertEqual(self.app.alerts, [])  # dismissed, same episode: not raised again
+        fw.status_reply = None
+        self.rig.inventory(self.app)
+        self.assertGreen()
+        self.assertIn("cleared at", open(self.rig.tmp + "/app.log").read())
+
+    def test_led_driver_error_is_shown_while_the_fan_works(self):
+        self.rig.fw(self.board).i2c_ok = False
+        self.board.send_led_command([0] * 6, 0)
+        self.rig.inventory(self.app)
+        text, colour = self.status()
+        self.assertIn("LED driver error", text); self.assertEqual(colour, gui.UI_COLORS["error"])
+        self.rig.fw(self.board).i2c_ok = True
+        self.rig.inventory(self.app)
+        self.assertGreen()
 
 
 if __name__ == "__main__":
