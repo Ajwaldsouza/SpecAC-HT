@@ -119,7 +119,19 @@ Start Part E with an operator present and no scheduled transition due for at lea
 
 ## Part B. Install the release from Git (alongside the old installation)
 
+The release goes into its own folder, `~/SpecAC-HT-candidate`. Cloning creates only that folder: nothing in `~/SpecAC-HT` is changed, and the old app can keep running, because Part B touches no board. Deleting `~/SpecAC-HT-candidate` removes the new copy completely.
+
+The two copies are separate programs, except for three things:
+
+| Shared | What it means |
+|---|---|
+| The data folder `~/Documents/SpecAC-HT/` | The new app keeps its settings and logs there. The old app ignores the new `settings.json` and the OFF marker, so they do not affect it. Preflight (C4) reads this folder |
+| The USB serial ports | Only one copy may control the boards. The old app stays in charge until E1. Never run both at once |
+| The autostart entry | Do **not** run `deploy/install_autostart.sh` before F17. It replaces `~/.config/autostart/specac-ht.desktop`, so the Pi would boot into the new copy. Until then the Pi keeps booting into the old app |
+
 ### B1. Clone the tagged release into a new folder
+
+Git is normally installed on Raspberry Pi OS. If `git --version` fails, run `sudo apt install git`.
 
 ```bash
 cd "$HOME"
@@ -134,7 +146,7 @@ Git reports `You are in 'detached HEAD' state`. That is expected for a tag.
 ```bash
 cd ~/SpecAC-HT-candidate
 git describe --tags --exact-match           # must print: v3.0-rc1
-git rev-parse HEAD                          # write it down
+git rev-parse HEAD                          # must print: 931abf74f9ffab1e69f97b775632521c33d82306
 git ls-remote origin 'refs/tags/v3.0-rc1^{}' # must print the same hash
 git status --short                          # must print nothing
 ```
@@ -145,6 +157,14 @@ git status --short                          # must print nothing
 - `status` is empty.
 
 **If not:** delete the folder and clone again. Do not use a plain `git pull` in the old folder: that could leave you on a different revision.
+
+**Then confirm the old installation is untouched:**
+
+```bash
+git -C ~/SpecAC-HT status --short             # the same as recorded in A3
+git -C ~/SpecAC-HT rev-parse HEAD             # the same as recorded in A3
+git -C ~/SpecAC-HT describe --tags --always   # for example v2.0
+```
 
 **Alternative: verified archive.** If the Pi cannot reach GitHub:
 1. Copy `SpecAC-HT-v3.0-rc1.tar.gz` and its `.sha256` file to `~`.
