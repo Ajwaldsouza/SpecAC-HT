@@ -1,6 +1,6 @@
-# Deploying and commissioning SpecAC-HT v3.0-rc1 on the Raspberry Pi
+# Deploying and commissioning SpecAC-HT v3.0-rc2 on the Raspberry Pi
 
-This guide installs release candidate **v3.0-rc1** of the host software next to the existing installation (v2.0). It then tests the candidate in software, migrates the configuration and commissions it on the 16 chambers.
+This guide installs release candidate **v3.0-rc2** of the host software next to the existing installation (v2.0). It then tests the candidate in software, migrates the configuration and commissions it on the 16 chambers.
 
 **What this release is:**
 - It has been verified in software against simulated boards. See `docs/RELEASE_CHANGELOG.md`.
@@ -136,7 +136,7 @@ Git is normally installed on Raspberry Pi OS. If `git --version` fails, run `sud
 ```bash
 cd "$HOME"
 test ! -e SpecAC-HT-candidate || echo "STOP: SpecAC-HT-candidate already exists. Choose another name or move it aside."
-git clone --branch v3.0-rc1 https://github.com/Ajwaldsouza/SpecAC-HT.git SpecAC-HT-candidate
+git clone --branch v3.0-rc2 https://github.com/Ajwaldsouza/SpecAC-HT.git SpecAC-HT-candidate
 ```
 
 Git reports `You are in 'detached HEAD' state`. That is expected for a tag.
@@ -145,14 +145,14 @@ Git reports `You are in 'detached HEAD' state`. That is expected for a tag.
 
 ```bash
 cd ~/SpecAC-HT-candidate
-git describe --tags --exact-match           # must print: v3.0-rc1
-git rev-parse HEAD                          # must print: 931abf74f9ffab1e69f97b775632521c33d82306
-git ls-remote origin 'refs/tags/v3.0-rc1^{}' # must print the same hash
+git describe --tags --exact-match           # must print: v3.0-rc2
+git rev-parse HEAD                          # write it down
+git ls-remote origin 'refs/tags/v3.0-rc2^{}' # must print the same hash
 git status --short                          # must print nothing
 ```
 
 **Works if:**
-- `describe` prints `v3.0-rc1`;
+- `describe` prints `v3.0-rc2`;
 - the two hashes are identical, and match the commit hash published with the release;
 - `status` is empty.
 
@@ -167,13 +167,13 @@ git -C ~/SpecAC-HT describe --tags --always   # for example v2.0
 ```
 
 **Alternative: verified archive.** If the Pi cannot reach GitHub:
-1. Copy `SpecAC-HT-v3.0-rc1.tar.gz` and its `.sha256` file to `~`.
+1. Copy `SpecAC-HT-v3.0-rc2.tar.gz` and its `.sha256` file to `~`.
 2. Run:
 
    ```bash
-   cd ~ && sha256sum -c SpecAC-HT-v3.0-rc1.tar.gz.sha256 &&
+   cd ~ && sha256sum -c SpecAC-HT-v3.0-rc2.tar.gz.sha256 &&
      test ! -e SpecAC-HT-candidate &&
-     tar -xzf SpecAC-HT-v3.0-rc1.tar.gz && ls SpecAC-HT-candidate
+     tar -xzf SpecAC-HT-v3.0-rc2.tar.gz && ls SpecAC-HT-candidate
    ```
 
 3. Continue only if the result says `OK`.
@@ -318,7 +318,7 @@ A first migration requires exit 0. Routine restarts of a commissioned system use
 
 ## Part D. Software tests before touching live hardware
 
-Every test in this part uses simulated boards and temporary folders. None of them opens a USB port or writes to `~/Documents/SpecAC-HT`. Expected results are for **exactly v3.0-rc1**.
+Every test in this part uses simulated boards and temporary folders. None of them opens a USB port or writes to `~/Documents/SpecAC-HT`. Expected results are for **exactly v3.0-rc2**.
 
 ### D1. Syntax and imports (seconds)
 
@@ -335,7 +335,7 @@ ls -l deploy/*.sh    # both must show x permission (-rwxr-xr-x)
 python3 -B -m unittest discover -s host/tests 2>&1 | tail -4
 ```
 
-**Works if:** the output ends with `Ran 187 tests in …s` and `OK`. A few log lines above that are normal.
+**Works if:** the output ends with `Ran 189 tests in …s` and `OK`. A few log lines above that are normal.
 
 **Establishes:** exact command histories against a model of the firmware, for:
 - pending edits and Apply / Apply All;
@@ -373,9 +373,9 @@ python3 -B tools/regression.py --long 2>&1 | tee ~/regression-result.txt | grep 
 python3 -B tools/mutation_check.py 2>&1 | tee ~/mutation-result.txt | tail -3
 ```
 
-**What it does:** it reopens 51 protections one at a time, in a temporary copy. The checkout is never changed.
+**What it does:** it reopens 53 protections one at a time, in a temporary copy. The checkout is never changed.
 
-**Works if:** the output ends with `51/51 detected`. Every line starts with `CAUGHT`, followed by the names of the tests that failed for that fault.
+**Works if:** the output ends with `53/53 detected`. Every line starts with `CAUGHT`, followed by the names of the tests that failed for that fault.
 
 **Establishes:** the D2 tests fail when any of these protections is removed. It does **not** establish complete coverage.
 
@@ -956,7 +956,7 @@ Check in the dark whether the XIAO status LEDs, and the blue blink every 30 s du
 - [ ] B3: firmware and mapping identical, labels checked.
 - [ ] C1: the clock is synchronised, or a supervised manual verification has been done.
 - [ ] C4 exit 0.
-- [ ] D2 187/187 and D3 65/65 on the Pi.
+- [ ] D2 189/189 and D3 65/65 on the Pi.
 - [ ] D5: your export's report is reviewed.
 - [ ] An operator is present.
 
@@ -1131,7 +1131,7 @@ Only one autostart entry may be active at a time.
 
 | What | Where |
 |---|---|
-| Candidate release | `~/SpecAC-HT-candidate` (tag `v3.0-rc1`) |
+| Candidate release | `~/SpecAC-HT-candidate` (tag `v3.0-rc2`) |
 | Previous installation | `~/SpecAC-HT`, plus the A3 backup folder |
 | Saved settings | `~/Documents/SpecAC-HT/settings.json` |
 | Protective OFF marker (temporary) | `~/Documents/SpecAC-HT/settings.json.lights-off` |

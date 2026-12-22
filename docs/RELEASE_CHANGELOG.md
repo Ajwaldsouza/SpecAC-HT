@@ -1,10 +1,10 @@
-# SpecAC-HT host release v3.0-rc1: engineering change record
+# SpecAC-HT host release v3.0-rc2: engineering change record
 
 **Status: release candidate.** The host software has been verified in software only, against simulated boards. **Hardware commissioning is still outstanding**, so this release is neither hardware-validated nor production-approved. Follow `docs/DEPLOY_AND_TEST.md`, then take the go/no-go decisions in its Part G.
 
 | Item | Value |
 |---|---|
-| Release tag | `v3.0-rc1`, on branch `review-fixes` |
+| Release tag | `v3.0-rc2`, on branch `review-fixes` |
 | Previous deployed version | `v2.0` (commit `ea6ef60`) |
 | Previous published branch head | `master` at `6859643`, never tagged and never commissioned |
 | Firmware (`microcontroller/main.py`, `pca9685.py`) | **Unchanged** since `v2.0`. Do not reflash |
@@ -34,8 +34,8 @@ It is written so that someone can understand the release without access to the r
 | `tools/preflight.py` | Read-only check before migration. It compares USB identities with the mapping and lists any saved state and OFF marker. |
 | `tools/legacy_report.py` | Read-only report on a `v2.0` export. |
 | `tools/fake_board.py`, `tools/regression.py` | Board simulator (pseudo-terminals) and the end-to-end GUI regression (65 checks). |
-| `tools/mutation_check.py` | Fault-injection runner. It reopens 51 protections one at a time, in disposable copies. |
-| `host/tests/` | Unit and integration tests (187) against a firmware model in `firmware_rig.py`. |
+| `tools/mutation_check.py` | Fault-injection runner. It reopens 53 protections one at a time, in disposable copies. |
+| `host/tests/` | Unit and integration tests (189) against a firmware model in `firmware_rig.py`. |
 | `deploy/` | The autostart launcher (`start_specac.sh`), its desktop entry, and the installer. |
 
 ### 1.2 Data flow
@@ -108,7 +108,7 @@ What the software **cannot** guarantee:
 
 ---
 
-### Since v3.0-rc1 (on `review-fixes`, not yet tagged)
+### Changes in v3.0-rc2 since v3.0-rc1
 
 | Item | Detail |
 |---|---|
@@ -372,7 +372,8 @@ All of the following were executed with simulated boards only, an isolated `HOME
 
 | Check | Command | Result |
 |---|---|---|
-| Unit and integration tests, Python 3.10.10 | `python3 -B -m unittest discover -s host/tests` | 187/187 OK |
+| v3.0-rc2: unit tests (Python 3.10 and 3.11), GUI regression, fault injection | the same commands as below | 189/189, 65/65, 53/53 |
+| v3.0-rc1: unit and integration tests, Python 3.10.10 | `python3 -B -m unittest discover -s host/tests` | 187/187 OK |
 | Same, Python 3.11.3 (the Pi version family), pySerial 3.5 | same | 187/187 OK |
 | Full GUI regression, real 30 s interval, 16 mapped boards plus 1 unmapped | `python3 -B tools/regression.py --long` | 65/65, about 220 s |
 | Fault injection | `python3 -B tools/mutation_check.py` | 51/51 detected by assertion failures |

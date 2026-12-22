@@ -10,7 +10,7 @@ When you apply a setting, the app converts each channel’s percentage to a duty
 
 The firmware saves the most recent LED and fan outputs on the board and restores them on boot. Closing the desktop app stops schedule changes and leaves the last outputs in effect.
 
-**Current release: v3.0-rc1 (release candidate, hardware commissioning outstanding).** What changed and why: [docs/RELEASE_CHANGELOG.md](docs/RELEASE_CHANGELOG.md). Before the first hardware trial, follow [the deployment and commissioning guide](docs/DEPLOY_AND_TEST.md) and its [printable checklist](docs/COMMISSIONING_CHECKLIST.md). Use an empty installation for global fault tests. The app restores saved settings on startup, probes boards every 30 seconds and retries unconfirmed values. A hardware acknowledgement cannot establish the emitted spectrum.
+**Current release: v3.0-rc2 (release candidate, hardware commissioning outstanding).** What changed and why: [docs/RELEASE_CHANGELOG.md](docs/RELEASE_CHANGELOG.md). Before the first hardware trial, follow [the deployment and commissioning guide](docs/DEPLOY_AND_TEST.md) and its [printable checklist](docs/COMMISSIONING_CHECKLIST.md). Use an empty installation for global fault tests. The app restores saved settings on startup, probes boards every 30 seconds and retries unconfirmed values. A hardware acknowledgement cannot establish the emitted spectrum.
 
 ### Features
 
@@ -55,9 +55,9 @@ The firmware saves the most recent LED and fan outputs on the board and restores
 1. Clone the release. To upgrade an existing installation, follow `docs/DEPLOY_AND_TEST.md` instead, which installs into a separate folder.
 
     ```sh
-    git clone --branch v3.0-rc1 https://github.com/Ajwaldsouza/SpecAC-HT.git
+    git clone --branch v3.0-rc2 https://github.com/Ajwaldsouza/SpecAC-HT.git
     cd SpecAC-HT
-    git describe --tags --exact-match   # v3.0-rc1
+    git describe --tags --exact-match   # v3.0-rc2
     ```
 
 2. Install the Python packages from Raspberry Pi OS. On bookworm, `pip install` into the system Python is blocked (PEP 668), so use `apt`:
@@ -199,7 +199,7 @@ specac-ht/
 │   ├── fake_board.py          # Board simulator (pseudo serial ports)
 │   ├── regression.py          # End-to-end checks of the app against the simulator
 │   ├── preflight.py           # Read-only check of USB identities and saved state before migration
-│   ├── mutation_check.py      # Fault injection in disposable copies (51 cases)
+│   ├── mutation_check.py      # Fault injection in disposable copies (53 cases)
 │   └── legacy_report.py       # Read-only report on an export from the previous version
 ├── docs/
 │   ├── HARDWARE.md            # Hardware reference and fixed signal settings
@@ -214,9 +214,9 @@ specac-ht/
 No hardware is needed. From the repository root:
 
 ```sh
-python3 -B -m unittest discover -s host/tests   # v3.0-rc1: Ran 187 tests ... OK
-python3 -B tools/regression.py --long           # v3.0-rc1: 65/65 checks passed. (needs a display)
-python3 -B tools/mutation_check.py              # v3.0-rc1: 51/51 detected (disposable copies)
+python3 -B -m unittest discover -s host/tests   # v3.0-rc2: Ran 189 tests ... OK
+python3 -B tools/regression.py --long           # v3.0-rc2: 65/65 checks passed. (needs a display)
+python3 -B tools/mutation_check.py              # v3.0-rc2: 53/53 detected (disposable copies)
 ```
 
 The regression script runs the real app against simulated boards (macOS or Linux) and prints one line per check. It briefly opens the app's window a few times.

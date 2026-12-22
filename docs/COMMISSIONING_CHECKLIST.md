@@ -1,4 +1,4 @@
-# SpecAC-HT v3.0-rc1: commissioning checklist (print me)
+# SpecAC-HT v3.0-rc2: commissioning checklist (print me)
 
 Section numbers refer to `docs/DEPLOY_AND_TEST.md`. Tick each box, and write values on the lines provided.
 - **⚠** means empty chambers or a test rig only.
@@ -18,8 +18,8 @@ Section numbers refer to `docs/DEPLOY_AND_TEST.md`. Tick each box, and write val
 
 ## B. Install from Git
 
-- [ ] B1: `git clone --branch v3.0-rc1 https://github.com/Ajwaldsouza/SpecAC-HT.git ~/SpecAC-HT-candidate`
-- [ ] B2: `git describe --tags --exact-match` = `v3.0-rc1`. HEAD = ____________, the same as `git ls-remote origin 'refs/tags/v3.0-rc1^{}'` and the published hash. `git status --short` is empty.
+- [ ] B1: `git clone --branch v3.0-rc2 https://github.com/Ajwaldsouza/SpecAC-HT.git ~/SpecAC-HT-candidate`
+- [ ] B2: `git describe --tags --exact-match` = `v3.0-rc2`. HEAD = ____________, the same as `git ls-remote origin 'refs/tags/v3.0-rc2^{}'` and the published hash. `git status --short` is empty.
 - [ ] B3: `diff -s` reports firmware (`main.py`, `pca9685.py`) and mapping identical to `~/SpecAC-HT`. SHA-256 of `main.py` starts `e89f8eb0`. **Do not reflash.**
 - [ ] B4: prints `python 3.11.x pyserial 3.5 tk 8.6`. `dialout` is listed.
 
@@ -34,9 +34,9 @@ Section numbers refer to `docs/DEPLOY_AND_TEST.md`. Tick each box, and write val
 ## D. Software tests (in `~/SpecAC-HT-candidate`)
 
 - [ ] D1: `compile OK`, `shell OK`, `deploy/*.sh` executable.
-- [ ] D2: `python3 -B -m unittest discover -s host/tests` gives **Ran 187 … OK**.
+- [ ] D2: `python3 -B -m unittest discover -s host/tests` gives **Ran 189 … OK**.
 - [ ] D3: `python3 -B tools/regression.py --long` gives **65/65 checks passed.** (desktop, 15–25 min)
-- [ ] D4: `python3 -B tools/mutation_check.py` gives **51/51 detected** (20–40 min).
+- [ ] D4: `python3 -B tools/mutation_check.py` gives **53/53 detected** (20–40 min).
 - [ ] D5: legacy report on your export: exit 0. Every warning resolved on paper.
 - [ ] D6: simulator rehearsal done (optional).
 
