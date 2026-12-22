@@ -5,7 +5,7 @@ import json
 from pathlib import Path
 import subprocess
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from firmware_rig import Rig, chamber, gui, setall
 import fake_board
@@ -273,7 +273,7 @@ class Installation(unittest.TestCase):
     def setUp(self):
         self.rig = Rig(self)
         self.mapping = Path(self.rig.tmp) / "map.txt"
-        self.lines = [f"{i}:SN{i}" for i in range(1, 17)]
+        self.lines = [f"{i}:sn{i}" for i in range(1, 17)]
 
     def run_preflight(self, lines):
         self.mapping.write_text("\n".join(lines))
@@ -283,9 +283,9 @@ class Installation(unittest.TestCase):
         return code, report.getvalue()
 
     def test_production_preflight_refuses_bad_mapping_and_bad_usb_identity(self):
-        self.rig.ports = [(f"/dev/port{i}", f"SN{i}") for i in range(1, 17)]
+        self.rig.ports = [(f"/dev/port{i}", f"sn{i}") for i in range(1, 17)]
         self.assertEqual(self.run_preflight(self.lines)[0], 0)
-        for bad in ("1:OTHER", "2:SN1", "2:", "0:XXX", "2:SN2:bad", "bad", "17:A"):
+        for bad in ("1:OTHER", "2:sn1", "2:", "0:XXX", "2:sn2:bad", "bad", "17:A"):
             lines = self.lines.copy()
             lines[1] = bad
             self.assertEqual(self.run_preflight(lines)[0], 1, bad)
@@ -293,19 +293,19 @@ class Installation(unittest.TestCase):
                 gui.read_mapping(self.mapping)
         self.assertEqual(self.run_preflight(self.lines[:-1])[0], 1)
         # The other 16 identities all remain present. A dict would hide an extra copy.
-        self.rig.ports.append(("/dev/extra", "SN1"))
+        self.rig.ports.append(("/dev/extra", "sn1"))
         self.assertEqual(self.run_preflight(self.lines)[0], 1)
-        self.rig.ports[-1] = ("/dev/port1", "SN17")
+        self.rig.ports[-1] = ("/dev/port1", "sn17")
         with self.assertRaises(ValueError):
             gui.unique_ports(self.rig.ports)
         self.rig.ports.pop()
         self.rig.ports.pop()
         self.assertEqual(self.run_preflight(self.lines)[0], 1)
-        self.rig.ports.append(("/dev/other", "SN1"))
+        self.rig.ports.append(("/dev/other", "sn1"))
         self.assertEqual(self.run_preflight(self.lines)[0], 1)
         self.rig.ports[-1] = ("/dev/other", "OTHER")
         self.assertEqual(self.run_preflight(self.lines)[0], 1)
-        self.rig.ports[-1] = ("/dev/other", "SN16")
+        self.rig.ports[-1] = ("/dev/other", "sn16")
         gui.record_dark_hold(gui.SETTINGS_FILE)
         code, text = self.run_preflight(self.lines)
         self.assertEqual(code, 2)
@@ -327,6 +327,42 @@ class Installation(unittest.TestCase):
         self.assertEqual(r.lines(), ["FAN_STATUS"])
         self.assertEqual(a.chamber_settings, {})
         self.assertIn("Read-only", a.panel_status(board)[0])
+
+    def windows_ports(self, mapping):
+        """The real mapped boards as Windows lists them: COM names, uppercase serials."""
+        return [Mock(vid=gui.XIAO_VID, pid=gui.XIAO_PID, device=f"COM{n + 2}", serial_number=sn.upper())
+                for n, sn in mapping.items()]
+
+    def test_one_mapping_file_identifies_boards_on_linux_and_windows(self):
+        shipped = Path(gui.SERIAL_MAPPING_FILE).read_text()
+        mapping = gui.read_mapping(gui.SERIAL_MAPPING_FILE)
+        windows = self.windows_ports(mapping)
+        linux = [Mock(vid=p.vid, pid=p.pid, device=f"/dev/ttyACM{i}", serial_number=p.serial_number.lower())
+                 for i, p in enumerate(windows)]
+        self.assertNotEqual([p.serial_number for p in windows], [p.serial_number for p in linux])
+        for ports in (windows, linux):
+            for text in (shipped, shipped.upper()):
+                with patch.dict(gui.os.environ, {gui.SIM_PORTS_ENV: ""}), \
+                     patch.object(gui, "list_board_ports", self.rig.enumerate_ports), \
+                     patch.object(gui.list_ports, "comports", return_value=ports):
+                    self.assertEqual(self.run_preflight(text.splitlines())[0], 0)
+                    found = {sn: device for device, sn in gui.list_board_ports()}
+                    self.assertEqual({n: found[sn] for n, sn in gui.read_mapping(self.mapping).items()},
+                                     {n: p.device for n, p in zip(mapping, ports)})
+
+    def test_serials_differing_only_in_case_are_duplicates(self):
+        lines = self.lines.copy()
+        lines[1] = "2:SN1"
+        self.mapping.write_text("\n".join(lines))
+        with self.assertRaises(ValueError):
+            gui.read_mapping(self.mapping)
+        ports = [Mock(vid=gui.XIAO_VID, pid=gui.XIAO_PID, device=f"COM{i}", serial_number=sn)
+                 for i, sn in enumerate(("ab1", "AB1", "ab2"))]
+        with patch.dict(gui.os.environ, {gui.SIM_PORTS_ENV: ""}), \
+             patch.object(gui.list_ports, "comports", return_value=ports):
+            safe, problems = gui.partition_ports(self.rig.enumerate_ports())
+        self.assertEqual(safe, [("COM2", "ab2")])
+        self.assertEqual(len(problems), 2)
 
     def test_migration_all_16_through_restart(self):
         r = self.rig

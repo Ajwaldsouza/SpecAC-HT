@@ -160,8 +160,8 @@ class Rig:
         port = f"/dev/ttyACM{n}"
         self.firmware[port] = Firmware()
         if present:
-            self.ports.append((port, f"SN{n}"))
-        b = gui.BoardConnection(port, f"SN{n}", queue.Queue(), n if chamber_number is None else chamber_number)
+            self.ports.append((port, f"sn{n}"))
+        b = gui.BoardConnection(port, f"sn{n}", queue.Queue(), n if chamber_number is None else chamber_number)
         b._stop_command_processor()  # the test runs each queue itself
         self.test.addCleanup(b.cleanup)
         b.present = present

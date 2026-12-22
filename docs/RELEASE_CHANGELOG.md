@@ -108,6 +108,15 @@ What the software **cannot** guarantee:
 
 ---
 
+### Since v3.0-rc1 (on `review-fixes`, not yet tagged)
+
+| Item | Detail |
+|---|---|
+| Problem | Board serial numbers were compared case-sensitively. The mapping holds lowercase serials, as Linux reports them. Windows usually reports the same serials in uppercase, so mapped boards appear as unmapped and read-only |
+| Correction | `canonical_serial` converts serials to lowercase in `read_mapping` and `list_board_ports`. Serials that differ only in case now count as duplicates. The mapping file is unchanged |
+| Tests | `test_one_mapping_file_identifies_boards_on_linux_and_windows`, `test_serials_differing_only_in_case_are_duplicates`; fault cases M45 and M46. Totals are now 189 unit tests and 53 fault cases |
+| Limits | Tested with simulated port listings only, not yet on a Windows PC. On Windows the app has no clock gate, no guard against a second copy and no autostart |
+
 ## 3. Corrections
 
 Severity uses the review scale:

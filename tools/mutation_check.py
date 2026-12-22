@@ -109,6 +109,10 @@ M = [
   'copies.append((serial if version else 0, stamp_old, serial, filename))', 'copies.append((0, stamp_old, serial, filename))'),
  ('M44 clear marker before durable state', G,
   'and not self.durability_warning:', ':'),
+ ('M45 USB serials compared case-sensitively', G,
+  '[(p.device, canonical_serial(p.serial_number)) for p', '[(p.device, p.serial_number) for p'),
+ ('M46 mapping serials compared case-sensitively', G,
+  'int(match[1]), canonical_serial(match[2])', 'int(match[1]), match[2]'),
 ]
 
 

@@ -53,7 +53,7 @@ class ReleaseTests(unittest.TestCase):
         self.assertIn("0/2", a.alert_var.get())
         r.pump(a)
         a.clear_alerts()
-        for msg in ("1/2", "Disconnected: 2", "SN17", "Verify darkness"):
+        for msg in ("1/2", "Disconnected: 2", "sn17", "Verify darkness"):
             self.assertIn(msg, a.alert_var.get())
         self.assertEqual(r.lines(), [setall()])
         a.toggle_all_lights()
@@ -130,10 +130,10 @@ class ReleaseTests(unittest.TestCase):
         r = self.r
         b2 = r.board(2)
         a = r.app([self.b, b2], {1:chamber({"RED":40}),2:chamber({"BLUE":20})})
-        a.chamber_mapping = {"SN1":1,"SN2":2}
-        r.ports.append(("/dev/extra", "SN2"))
+        a.chamber_mapping = {"sn1":1,"sn2":2}
+        r.ports.append(("/dev/extra", "sn2"))
         self.assertEqual(sorted(a.detect_xiao_boards(), key=lambda x:x[2]),
-                         [[self.b.port,"SN1",1],[None,"SN2",2]])
+                         [[self.b.port,"sn1",1],[None,"sn2",2]])
         self.assertIsNone(b2._resolve_port())
         a._check_inventory(a.boards)
         r.pump(a)

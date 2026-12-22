@@ -185,6 +185,12 @@ ZERO_DUTY_CYCLES = tuple([0] * NUM_LED_CHANNELS) # Use tuple for immutable zero 
 XIAO_VID = 0x2E8A  # MicroPython on RP2040
 XIAO_PID = 0x0005
 
+def canonical_serial(sn):
+    """One spelling per board on every OS: Linux reports the board's own lowercase
+    serial, Windows reports the same serial in uppercase. None stays None."""
+    return sn.lower() if isinstance(sn, str) else sn
+
+
 def read_mapping(path, *, complete=True):
     """Read one unambiguous chamber -> USB serial mapping, or reject the file."""
     mapping = {}
@@ -196,7 +202,7 @@ def read_mapping(path, *, complete=True):
             match = re.fullmatch(r"([1-9][0-9]*):\s*([^\s:]+)", line)
             if not match:
                 raise ValueError(f"Invalid mapping line {line_no} in {path}")
-            chamber, serial_number = int(match[1]), match[2]
+            chamber, serial_number = int(match[1]), canonical_serial(match[2])
             if chamber > MAX_BOARDS or chamber in mapping:
                 raise ValueError(f"Invalid or repeated chamber {chamber} on line {line_no}")
             if serial_number in mapping.values():
@@ -244,8 +250,8 @@ def list_board_ports():
     if sim_file:
         with open(sim_file, 'r') as f:
             data = json.load(f)
-        return [(b["device"], b.get("serial")) for b in data.get("boards", []) if b.get("device")]
-    return [(p.device, p.serial_number) for p in list_ports.comports()
+        return [(b["device"], canonical_serial(b.get("serial"))) for b in data.get("boards", []) if b.get("device")]
+    return [(p.device, canonical_serial(p.serial_number)) for p in list_ports.comports()
             if p.vid == XIAO_VID and p.pid == XIAO_PID]
 # --- End Board Discovery ---
 

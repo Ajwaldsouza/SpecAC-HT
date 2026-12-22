@@ -226,6 +226,8 @@ To try the app by hand against simulated boards, run `python3 tools/fake_board.p
 
 During operation, ambiguous USB identities are isolated. Other uniquely identified boards remain controllable. A malformed mapping makes the entire installation read-only. Use exactly one unique serial number for each chamber 1–16 in `microcontroller/microcontroller_serial.txt`. Run `python3 tools/preflight.py` before first migration. Exit 0 requires all 16 identities with no extra boards or saved state. Exit 1 signals an invalid setup. Exit 2 means existing state needs review. The example shows the line format.
 
+Upper and lower case do not matter in serial numbers, so the same file works on the Raspberry Pi and on Windows (Windows usually reports USB serials in uppercase).
+
 ```r
 chamber_number:serial_number
 ```

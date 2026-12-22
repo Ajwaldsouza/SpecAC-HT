@@ -63,7 +63,7 @@ class ListBoardPorts(unittest.TestCase):
         old = os.environ.get(gui.SIM_PORTS_ENV)
         os.environ[gui.SIM_PORTS_ENV] = f.name
         try:
-            self.assertEqual(gui.list_board_ports(), [("/dev/ttys001", "ABC")])
+            self.assertEqual(gui.list_board_ports(), [("/dev/ttys001", "abc")])
         finally:
             if old is None:
                 del os.environ[gui.SIM_PORTS_ENV]
@@ -140,7 +140,7 @@ class LogRotation(unittest.TestCase):
 class ResolvePort(unittest.TestCase):
     def _board(self, port="/dev/old"):
         import queue
-        board = gui.BoardConnection(port, "SERIAL1", queue.Queue(), 7)
+        board = gui.BoardConnection(port, "serial1", queue.Queue(), 7)
         self.addCleanup(board.cleanup)
         return board
 
